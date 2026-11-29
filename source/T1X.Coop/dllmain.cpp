@@ -4,6 +4,7 @@
 #include "patterns.hpp"
 #include "code_caves.hpp"
 #include "dmenu.hpp"
+#include "coop.hpp"
 
 HMODULE baseModule = GetModuleHandle(NULL);
 #define wstr(s) L#s
@@ -273,6 +274,7 @@ void __stdcall Main()
     LoggingInit(L"" PROJECT_NAME, LogPath);
     ReadConfig();
     ApplyDebugPatches();
+    Coop::Init();
     LOG(L"Shutting down " wstr(fp_log) " file handle.\n");
     fclose(fp_log);
 }
@@ -286,7 +288,11 @@ BOOL APIENTRY DllMain( HMODULE hModule,
     {
     case DLL_PROCESS_ATTACH:
     {
-        Main();
+        // The ASI loader also runs inside launcher.exe; only patch the game itself.
+        wchar_t self[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        if (wcsstr(self, L"tlou-i") != nullptr)
+            Main();
     }
     case DLL_THREAD_ATTACH:
     case DLL_THREAD_DETACH:
