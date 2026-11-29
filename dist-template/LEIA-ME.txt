@@ -1,0 +1,31 @@
+TLOU Co-op (versão de teste v0) — The Last of Us Part I (PC, versão 1.1.3 / build 3817329)
+
+O QUE FAZ AGORA
+- Cada jogador joga com o Joel no próprio PC, no mesmo capítulo.
+- A Ellie no seu jogo copia a posição e a direção do Joel do seu amigo (e vice-versa).
+- A IA da Ellie ainda está ligada (falas, animações e combate dela ainda são do jogo).
+  Esta versão serve para testar a conexão e a sincronização.
+
+INSTALAÇÃO (nos dois PCs)
+1. Feche o jogo.
+2. Copie winmm.dll, T1X.Coop.asi e T1X.Coop.ini para a pasta do jogo
+   (onde fica tlou-i.exe).
+3. Abra T1X.Coop.ini e coloque em PeerIP o IP do OUTRO jogador.
+   - Mesma rede: IP local dele (ex.: 192.168.0.15).
+   - Pela internet: usem uma VPN de jogos (Tailscale, ZeroTier ou Radmin VPN)
+     e coloquem o IP que ela mostra para o outro PC.
+   - A porta (Port) tem que ser igual nos dois. Padrão: 47601 (UDP).
+4. Se o Firewall do Windows perguntar, permita o jogo em redes privadas.
+
+COMO JOGAR
+1. Abram o jogo. Na tela de título, abram o menu de debug: Back + L3 no controle
+   (ou Ctrl + ~ no teclado).
+2. Tasks > Play Task > escolham o MESMO capítulo e a MESMA tarefa nos dois PCs.
+3. Pronto: a Ellie de cada um passa a seguir o outro jogador.
+
+DESINSTALAR
+Apague winmm.dll, T1X.Coop.asi, T1X.Coop.ini e T1X.Coop.log da pasta do jogo.
+
+SEGURANÇA
+O mod só aceita pacotes do IP configurado em PeerIP e ignora qualquer outro.
+Não deixem a porta aberta no roteador se não estiverem jogando.

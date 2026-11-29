@@ -815,6 +815,19 @@ namespace Coop
         FindRawDevices();
         LOG(L"Coop: USER32 hooks (raw input, foreground): %d (kb=%p mouse=%p)\n", HookUser32Iat(), s_kbDevice, s_mouseDevice);
         CreateThread(nullptr, 0, ControlThread, nullptr, 0, nullptr);
+
+        // [Coop] section of T1X.Coop.ini (next to the game exe): PeerIP, Port, AutoStart.
+        wchar_t ini[MAX_PATH]; GetModuleFileNameW(nullptr, ini, MAX_PATH);
+        if (wchar_t* slash = wcsrchr(ini, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - ini), L"T1X.Coop.ini");
+        wchar_t wip[64]{};
+        GetPrivateProfileStringW(L"Coop", L"PeerIP", L"", wip, 64, ini);
+        UINT port = GetPrivateProfileIntW(L"Coop", L"Port", 47601, ini);
+        if (GetPrivateProfileIntW(L"Coop", L"AutoStart", 0, ini) && wip[0])
+        {
+            char ip[64]{}; WideCharToMultiByte(CP_UTF8, 0, wip, -1, ip, sizeof(ip), nullptr, nullptr);
+            bool ok = port >= 1024 && port <= 65535 && PeerStart(ip, (uint16_t)port);
+            LOG(L"Coop: peer %s:%u autostart %s\n", wip, port, ok ? L"ok" : L"FAILED");
+        }
         HANDLE watch = CreateThread(nullptr, 0, CompanionWatchThread, nullptr, 0, nullptr);
         if (watch) SetThreadPriority(watch, THREAD_PRIORITY_BELOW_NORMAL);
         LOG(L"Coop: control server on 127.0.0.1:%u\n", kControlPort);
