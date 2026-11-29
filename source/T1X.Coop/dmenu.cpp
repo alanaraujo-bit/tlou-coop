@@ -52,8 +52,28 @@ const char* FormatEntryText(const char* fmt, ...)
 
 uint32_t spawn_count = 0;
 
+// Coop: per-class look override (player vs companion) and call statistics.
+uint64_t LookStatVt[16]{};
+uint64_t LookStatCount[16]{};
+uint64_t LookOverrideVt[4]{};       // object vtable (absolute) -> forced look
+StringId64 LookOverrideId[4]{};
+
 uintptr_t* ReadLookID_Hook(uintptr_t PlayerPtr, uintptr_t* LookIDPtr)
 {
+    uint64_t vt = *(uint64_t*)PlayerPtr;
+    for (int i = 0; i < 16; i++)
+    {
+        if (LookStatVt[i] == vt) { LookStatCount[i]++; break; }
+        if (!LookStatVt[i]) { LookStatVt[i] = vt; LookStatCount[i] = 1; break; }
+    }
+    for (int i = 0; i < 4; i++)
+    {
+        if (LookOverrideVt[i] && LookOverrideVt[i] == vt)
+        {
+            *LookIDPtr = LookOverrideId[i];
+            return LookIDPtr;
+        }
+    }
     if (OverrideLookID)
     {
         *LookIDPtr = CurrentOverrideLookID;

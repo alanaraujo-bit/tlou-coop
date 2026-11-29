@@ -12,7 +12,10 @@
 
 extern bool OverrideLookID;           // dmenu.cpp: ReadLookID hook override
 extern StringId64 CurrentOverrideLookID;
+extern uint64_t LookStatVt[16], LookStatCount[16], LookOverrideVt[4];
+extern StringId64 LookOverrideId[4];
 extern LoadActorByName_Caller_ptr LoadActorByName_Caller;   // dmenu.cpp
+extern RestartCheckpointInternal_Caller_ptr RestartCheckpointInternal_Caller;
 #include <vector>
 #pragma comment(lib, "ws2_32.lib")
 
@@ -450,6 +453,50 @@ namespace Coop
         return slot;
     }
 
+    // ---- Companion look swap: spawn the companion with another character's look ----
+    // Buddy::Init(this, const ProcessSpawnInfo&) runs before the look is applied. We rewrite the look
+    // SID inside the spawn info (and one pointer level below) when it matches the companion's look.
+    constexpr uint64_t kBuddyInitRva = 0x146d2cc;
+    static std::atomic<uint64_t> s_swapFromLook{0}, s_swapToLook{0};
+    static std::atomic<uint64_t> s_swapHits{0}, s_buddyInits{0};
+    static uintptr_t s_buddyInitTramp = 0;
+
+    static int ReplaceSidIn(uint64_t base, size_t len, uint64_t from, uint64_t to)
+    {
+        static uint64_t buf[0x100];
+        if (len > sizeof(buf) || !SafeRead(base, buf, len)) return 0;
+        int n = 0;
+        for (size_t k = 0; k < len / 8; k++)
+            if (buf[k] == from) { SIZE_T w; if (WriteProcessMemory(GetCurrentProcess(), (LPVOID)(base + k * 8), &to, 8, &w)) n++; }
+        return n;
+    }
+
+    static uint64_t BuddyInitHook(uint64_t self, uint64_t spawnInfo, uint64_t c, uint64_t d)
+    {
+        s_buddyInits++;
+        uint64_t from = s_swapFromLook, to = s_swapToLook;
+        if (from && to && spawnInfo)
+        {
+            int n = ReplaceSidIn(spawnInfo, 0x400, from, to);
+            static uint64_t ptrs[0x80];
+            if (SafeRead(spawnInfo, ptrs, sizeof(ptrs)))
+                for (int k = 0; k < 0x80; k++)
+                    if (ptrs[k] > 0x10000000 && !(ptrs[k] & 7)) n += ReplaceSidIn(ptrs[k], 0x400, from, to);
+            if (n) s_swapHits += n;
+        }
+        return ((Fn4)s_buddyInitTramp)(self, spawnInfo, c, d);
+    }
+
+    static bool InstallBuddyInitHook()
+    {
+        uintptr_t addr = (uintptr_t)GetModuleHandleW(nullptr) + kBuddyInitRva;
+        size_t len = Memory::GetInstructionSize(addr, 14);
+        s_buddyInitTramp = len ? Memory::CreatePrologueHook(addr, 14) : 0;
+        if (!s_buddyInitTramp) return false;
+        Memory::DetourFunction64((void*)addr, (void*)BuddyInitHook, (DWORD)len);
+        return true;
+    }
+
     // ---- Peer link: exchange local player locator, apply the remote one to the companion ----
     constexpr uint64_t kRotOffset = 0x1c0;          // quaternion (x,y,z,w) following the position
     constexpr uint32_t kMagic = 0x4F434C54;         // "TLCO"
@@ -742,9 +789,38 @@ namespace Coop
         s_respawnDone = true;
     }
 
+    // ---- Game-thread jobs: control commands that must run inside the game loop ----
+    static void Handle(const char* cmd, char* reply, size_t replyLen);
+    static std::mutex s_jobLock;
+    static char s_jobCmd[1024]{};
+    static char s_jobReply[16384]{};
+    static HANDLE s_jobDone = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    static std::atomic<bool> s_jobPending{false};
+
+    // Called from the control thread. The job runs as "gt:<cmd>" on the next frame.
+    static bool RunOnGameThread(const char* cmd, char* reply, size_t replyLen)
+    {
+        std::lock_guard<std::mutex> g(s_jobLock);
+        sprintf_s(s_jobCmd, "gt:%s", cmd);
+        s_jobReply[0] = 0;
+        ResetEvent(s_jobDone);
+        s_jobPending = true;
+        if (WaitForSingleObject(s_jobDone, 5000) != WAIT_OBJECT_0) { s_jobPending = false; return false; }
+        strcpy_s(reply, replyLen, s_jobReply);
+        return true;
+    }
+
+    static void RunGameThreadJob()
+    {
+        if (!s_jobPending.exchange(false)) return;
+        Handle(s_jobCmd, s_jobReply, sizeof(s_jobReply));
+        SetEvent(s_jobDone);
+    }
+
     // Called from the game's per-frame XInput poll (game main thread).
     static void Tick()
     {
+        RunGameThreadJob();
         RunPendingNatives();
         s_ellieCached = EllieAddr();
         SyncAiGate(s_peerOn || s_recMode == 2);
@@ -845,6 +921,163 @@ namespace Coop
                 float v[3]{};
                 SafeRead(found[i] + 0x1b0, v, sizeof(v));
                 off += sprintf_s(reply + off, replyLen - off, "\n%llx %.2f %.2f %.2f", (unsigned long long)found[i], v[0], v[1], v[2]);
+            }
+            return;
+        }
+        if (strncmp(cmd, "native?", 7) == 0)
+        {
+            // Script-manager calls must run on the game thread: hand off and wait for Tick().
+            if (!RunOnGameThread(cmd, reply, replyLen)) strcpy_s(reply, replyLen, "err game thread did not run the job (not in game?)");
+            return;
+        }
+        if (strncmp(cmd, "qfind", 5) == 0)
+        {
+            // qfind <hexvalue>: every 8-aligned occurrence in private RW memory (all heaps, not just actors)
+            unsigned long long v = 0;
+            if (sscanf_s(cmd + 5, "%llx", &v) != 1) { strcpy_s(reply, replyLen, "err usage: qfind <value>"); return; }
+            static uint8_t chunk[1 << 20];
+            static uint64_t hits[200]; int n = 0; size_t scanned = 0;
+            MEMORY_BASIC_INFORMATION mbi;
+            for (uint8_t* p = nullptr; VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi); p = (uint8_t*)mbi.BaseAddress + mbi.RegionSize)
+            {
+                if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || mbi.Protect != PAGE_READWRITE) continue;
+                for (size_t o = 0; o < mbi.RegionSize; o += sizeof(chunk))
+                {
+                    size_t len = min(sizeof(chunk), mbi.RegionSize - o);
+                    uint64_t a = (uint64_t)mbi.BaseAddress + o;
+                    SIZE_T got = 0;
+                    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)a, chunk, len, &got) || got != len) continue;
+                    scanned += len;
+                    for (size_t k = 0; k + 8 <= len; k += 8)
+                        if (*(uint64_t*)(chunk + k) == v) { if (n < 200) hits[n] = a + k; n++; }
+                }
+            }
+            int off = sprintf_s(reply, replyLen, "qfind %llx hits=%d scanned=%lluMB", v, n, (unsigned long long)(scanned >> 20));
+            for (int i = 0; i < n && i < 200 && (size_t)off + 24 < replyLen; i++) off += sprintf_s(reply + off, replyLen - off, "\n%llx", (unsigned long long)hits[i]);
+            return;
+        }
+        if (strncmp(cmd, "sidscan", 7) == 0)
+        {
+            // sidscan <hexaddr> <hexlen> <name>: find SID(name) in [addr, addr+len) and one pointer level below
+            unsigned long long a = 0; unsigned len = 0; char name[64]{};
+            if (sscanf_s(cmd + 7, "%llx %x %63s", &a, &len, name, (unsigned)sizeof(name)) != 3 || len > 0x8000) { strcpy_s(reply, replyLen, "err usage: sidscan <addr> <hexlen> <name>"); return; }
+            StringId64 sid = SID(name);
+            static uint64_t buf[0x1000], sub[0x100];
+            int off = sprintf_s(reply, replyLen, "sid %s=%llx", name, (unsigned long long)sid);
+            if (!SafeRead(a, buf, len)) { strcat_s(reply, replyLen, " (read failed)"); return; }
+            for (unsigned k = 0; k < len / 8 && (size_t)off + 80 < replyLen; k++)
+            {
+                if (buf[k] == sid) off += sprintf_s(reply + off, replyLen - off, "\ndirect +%x", k * 8);
+                uint64_t p = buf[k];
+                if (p < 0x10000000 || (p & 7) || !SafeRead(p, sub, sizeof(sub))) continue;
+                for (int j = 0; j < 0x100; j++)
+                    if (sub[j] == sid) { off += sprintf_s(reply + off, replyLen - off, "\n[+%x]=%llx -> +%x", k * 8, (unsigned long long)p, j * 8); break; }
+            }
+            return;
+        }
+        if (strncmp(cmd, "lookstats", 9) == 0)
+        {
+            uint64_t lo = (uint64_t)GetModuleHandleW(nullptr);
+            int off = sprintf_s(reply, replyLen, "lookstats (vt rva: calls)");
+            for (int i = 0; i < 16 && LookStatVt[i]; i++)
+                off += sprintf_s(reply + off, replyLen - off, "\n%llx: %llu", (unsigned long long)(LookStatVt[i] - lo), (unsigned long long)LookStatCount[i]);
+            for (int i = 0; i < 4; i++)
+                if (LookOverrideVt[i]) off += sprintf_s(reply + off, replyLen - off, "\noverride vt=%llx look=%llx", (unsigned long long)(LookOverrideVt[i] - lo), (unsigned long long)LookOverrideId[i]);
+            return;
+        }
+        if (strncmp(cmd, "lookfor", 7) == 0)
+        {
+            // lookfor <vtrva> <lookname|none>: force a look for every object of that class
+            unsigned long long rva = 0; char look[64]{};
+            if (sscanf_s(cmd + 7, "%llx %63s", &rva, look, (unsigned)sizeof(look)) != 2) { strcpy_s(reply, replyLen, "err usage: lookfor <vtrva> <look|none>"); return; }
+            uint64_t vt = (uint64_t)GetModuleHandleW(nullptr) + rva;
+            int slot = -1;
+            for (int i = 0; i < 4; i++) if (LookOverrideVt[i] == vt) slot = i;
+            for (int i = 0; i < 4 && slot < 0; i++) if (!LookOverrideVt[i]) slot = i;
+            if (slot < 0) { strcpy_s(reply, replyLen, "err no slot"); return; }
+            if (strcmp(look, "none") == 0) { LookOverrideVt[slot] = 0; LookOverrideId[slot] = 0; }
+            else { LookOverrideId[slot] = SID(look); LookOverrideVt[slot] = vt; }
+            strcpy_s(reply, replyLen, "ok");
+            return;
+        }
+        if (strncmp(cmd, "spawner", 7) == 0 && cmd[7] == ' ')
+        {
+            if (!RunOnGameThread(cmd, reply, replyLen)) strcpy_s(reply, replyLen, "err game thread did not run the job");
+            return;
+        }
+        if (strncmp(cmd, "gt:spawner", 10) == 0)
+        {
+            // spawner <name...>: get-spawner for each name; prints pointer and SIDs of known looks found inside
+            static const char* kLooks[] = { "t1x-ellie-costume-01", "t1x-joel-costume-01", "ellie", "joel", "t1x-ellie", "t1x-joel" };
+            uintptr_t entry = ScriptManager_LookupClass ? ScriptManager_LookupClass(SID("get-spawner"), 0) : 0;
+            uintptr_t fn = 0;
+            if (!entry || !SafeRead(entry + 8, &fn, 8) || !fn) { strcpy_s(reply, replyLen, "err get-spawner missing"); return; }
+            using GetSpawner_t = void (*)(uintptr_t*, uint32_t, StringId64*);
+            int off = sprintf_s(reply, replyLen, "spawners:");
+            const char* p = cmd + 10; char name[64]; int n = 0;
+            while (sscanf_s(p, "%63s%n", name, (unsigned)sizeof(name), &n) == 1 && (size_t)off + 300 < replyLen)
+            {
+                p += n;
+                uintptr_t sp = 0; StringId64 sid = SID(name);
+                ((GetSpawner_t)fn)(&sp, 1, &sid);
+                off += sprintf_s(reply + off, replyLen - off, "\n%s -> %llx", name, (unsigned long long)sp);
+                if (!sp) continue;
+                static uint64_t mem[0x80];
+                if (!SafeRead(sp, mem, sizeof(mem))) continue;
+                for (int k = 0; k < 0x80; k++)
+                    for (const char* l : kLooks)
+                        if (mem[k] == SID(l)) off += sprintf_s(reply + off, replyLen - off, " [+%x=%s]", k * 8, l);
+            }
+            return;
+        }
+        if (strncmp(cmd, "restartcp", 9) == 0)
+        {
+            if (!RunOnGameThread(cmd, reply, replyLen)) strcpy_s(reply, replyLen, "err game thread did not run the job");
+            return;
+        }
+        if (strncmp(cmd, "gt:restartcp", 12) == 0)
+        {
+            // restartcp <a 0|1> <b 0|1>: RestartCheckpointInternal(a, b)
+            int a = 0, b = 0;
+            sscanf_s(cmd + 12, "%d %d", &a, &b);
+            if (!RestartCheckpointInternal_Caller) { strcpy_s(reply, replyLen, "err restart fn missing"); return; }
+            bool r = RestartCheckpointInternal_Caller(a != 0, b != 0);
+            sprintf_s(reply, replyLen, "restart checkpoint(%d,%d) -> %d", a, b, (int)r);
+            return;
+        }
+        if (strncmp(cmd, "lookswap", 8) == 0)
+        {
+            // lookswap <fromSIDhex> <toSIDhex> | lookswap off | lookswap (status)
+            unsigned long long from = 0, to = 0;
+            if (strstr(cmd, "off")) { s_swapFromLook = 0; s_swapToLook = 0; }
+            else if (sscanf_s(cmd + 8, "%llx %llx", &from, &to) == 2) { s_swapFromLook = from; s_swapToLook = to; }
+            sprintf_s(reply, replyLen, "lookswap from=%llx to=%llx hits=%llu buddyInits=%llu hooked=%d", (unsigned long long)s_swapFromLook.load(),
+                (unsigned long long)s_swapToLook.load(), (unsigned long long)s_swapHits.load(), (unsigned long long)s_buddyInits.load(), s_buddyInitTramp != 0);
+            return;
+        }
+        if (strncmp(cmd, "writeq", 6) == 0)
+        {
+            // writeq <hexaddr> <hexvalue>
+            unsigned long long a = 0, v = 0;
+            if (sscanf_s(cmd + 6, "%llx %llx", &a, &v) != 2 || a < 0x10000) { strcpy_s(reply, replyLen, "err usage: writeq <addr> <value>"); return; }
+            SIZE_T w = 0;
+            BOOL ok = WriteProcessMemory(GetCurrentProcess(), (LPVOID)a, &v, 8, &w);
+            strcpy_s(reply, replyLen, ok ? "ok" : "err write failed");
+            return;
+        }
+        if (strncmp(cmd, "gt:native?", 10) == 0)
+        {
+            // native? <name> [name...]: which DC script natives exist (lookup only, nothing is called)
+            int off = sprintf_s(reply, replyLen, "natives:");
+            const char* p = cmd + 10;
+            char name[64];
+            int n = 0;
+            while (sscanf_s(p, "%63s%n", name, (unsigned)sizeof(name), &n) == 1 && (size_t)off + 100 < replyLen)
+            {
+                p += n;
+                uintptr_t e0 = ScriptManager_LookupClass ? ScriptManager_LookupClass(SID(name), 0) : 0;
+                uintptr_t e1 = ScriptManager_LookupClass ? ScriptManager_LookupClass(SID(name), 1) : 0;
+                if (e0 || e1) off += sprintf_s(reply + off, replyLen - off, "\n%s e0=%llx e1=%llx", name, (unsigned long long)e0, (unsigned long long)e1);
             }
             return;
         }
@@ -1177,6 +1410,7 @@ namespace Coop
         }
         // Patch Npc::Update before any game thread runs it; toggled later without re-patching.
         LOG(L"Coop: AI gate slot %d\n", GateSet(kNpcUpdateRva, 0, 0, false));
+        LOG(L"Coop: Buddy::Init hook %s\n", InstallBuddyInitHook() ? L"ok" : L"FAILED");
         HANDLE watch = CreateThread(nullptr, 0, CompanionWatchThread, nullptr, 0, nullptr);
         if (watch) SetThreadPriority(watch, THREAD_PRIORITY_BELOW_NORMAL);
         LOG(L"Coop: control server on 127.0.0.1:%u\n", kControlPort);
