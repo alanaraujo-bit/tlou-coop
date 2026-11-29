@@ -264,20 +264,33 @@ namespace Coop
 
     // Visits the player's heap allocation in 1 MB snapshots. fn(chunkAddr, data, size, ctx).
     using ChunkFn = void (*)(uint64_t, const uint8_t*, size_t, void*);
+    // Actor heap: the allocation that held the companion's process record last time it was found.
+    // After the player respawns (e.g. as Ellie) the player object can live in a different allocation.
+    static std::atomic<uint64_t> s_actorHeapHint{0};
+    static thread_local bool t_scanAllMemory = false;   // set by callers that need a full sweep
+
     static size_t ForEachPlayerHeapChunk(ChunkFn fn, void* ctx)
     {
-        static uint8_t buf[1 << 20];
+        static thread_local uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, 1 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        constexpr size_t kBuf = 1 << 20;
         MEMORY_BASIC_INFORMATION mbi;
-        if (!PlayerPtrAddr || VirtualQuery((void*)PlayerPtrAddr, &mbi, sizeof(mbi)) != sizeof(mbi)) return 0;
-        void* alloc = mbi.AllocationBase;
+        void* alloc = nullptr;
+        if (!t_scanAllMemory)
+        {
+            uint64_t hint = s_actorHeapHint ? s_actorHeapHint.load() : PlayerPtrAddr;
+            if (!hint || VirtualQuery((void*)hint, &mbi, sizeof(mbi)) != sizeof(mbi)) return 0;
+            alloc = mbi.AllocationBase;
+        }
         size_t scanned = 0;
-        for (uint8_t* p = (uint8_t*)alloc; VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.AllocationBase == alloc;
+        for (uint8_t* p = (uint8_t*)alloc; VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi) && (t_scanAllMemory || mbi.AllocationBase == alloc);
              p = (uint8_t*)mbi.BaseAddress + mbi.RegionSize)
         {
-            if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mbi.Protect & (PAGE_READWRITE | PAGE_READONLY))) continue;
-            for (size_t o = 0; o < mbi.RegionSize; o += sizeof(buf))
+            if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mbi.Protect & PAGE_READWRITE)) continue;
+            if (t_scanAllMemory && (mbi.Type != MEM_PRIVATE || mbi.RegionSize > (1ull << 32))) continue;
+            if (!buf) return 0;
+            for (size_t o = 0; o < mbi.RegionSize; o += kBuf)
             {
-                size_t n = min(sizeof(buf), mbi.RegionSize - o);
+                size_t n = min(kBuf, mbi.RegionSize - o);
                 uint64_t a = (uint64_t)mbi.BaseAddress + o;
                 SIZE_T got = 0;
                 if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)a, buf, n, &got) || got != n) continue;
@@ -403,11 +416,22 @@ namespace Coop
         auto nt = (IMAGE_NT_HEADERS*)((uint8_t*)lo + ((IMAGE_DOS_HEADER*)lo)->e_lfanew);
         uint64_t hi = lo + nt->OptionalHeader.SizeOfImage;
         ps.vt = lo + kEllieVtRva;
-        ForEachPlayerHeapChunk(PairScanChunk, &ps);
-        for (int i = 0; i < ps.n && i < 32; i++)
+        // Pass 1: the known actor heap (fast). Pass 2: every private RW region (after the player moved heaps).
+        for (int pass = 0; pass < 2; pass++)
         {
-            uint64_t recVt = 0;
-            if (SafeRead(ps.slots[i] - 0x38, &recVt, 8) && recVt >= lo && recVt < hi) return ps.slots[i];
+            ps.n = 0;
+            t_scanAllMemory = pass == 1;
+            ForEachPlayerHeapChunk(PairScanChunk, &ps);
+            t_scanAllMemory = false;
+            for (int i = 0; i < ps.n && i < 32; i++)
+            {
+                uint64_t recVt = 0;
+                if (SafeRead(ps.slots[i] - 0x38, &recVt, 8) && recVt >= lo && recVt < hi)
+                {
+                    s_actorHeapHint = ps.slots[i];   // remember which allocation holds actors
+                    return ps.slots[i];
+                }
+            }
         }
         return 0;
     }
@@ -925,7 +949,7 @@ namespace Coop
         if (!s_peerOn && s_recMode != 2) { CoopStatusText[0] = 0; return; }
         StatePacket r; ULONGLONG at;
         { std::lock_guard<std::mutex> g(s_remoteLock); r = s_remote; at = s_remoteAt; }
-        const char* role = s_autoBecome ? "Ellie" : "Joel";
+        const char* role = (s_autoBecome || OverrideLookID) ? "Ellie" : "Joel";
         if (!at || now - at > 2000)
         {
             sprintf_s(CoopStatusText, "CO-OP (%s): aguardando parceiro...", role);
@@ -1660,7 +1684,8 @@ namespace Coop
         if (GetPrivateProfileIntW(L"Coop", L"AutoStart", 0, ini) && wip[0])
         {
             char ip[64]{}; WideCharToMultiByte(CP_UTF8, 0, wip, -1, ip, sizeof(ip), nullptr, nullptr);
-            bool ok = port >= 1024 && port <= 65535 && PeerStart(ip, (uint16_t)port);
+            UINT lport = GetPrivateProfileIntW(L"Coop", L"LocalPort", 0, ini);   // only for same-machine tests
+            bool ok = port >= 1024 && port <= 65535 && (lport == 0 || (lport >= 1024 && lport <= 65535)) && PeerStart(ip, (uint16_t)port, (uint16_t)lport);
             LOG(L"Coop: peer %s:%u autostart %s\n", wip, port, ok ? L"ok" : L"FAILED");
         }
         // Patch Npc::Update before any game thread runs it; toggled later without re-patching.
