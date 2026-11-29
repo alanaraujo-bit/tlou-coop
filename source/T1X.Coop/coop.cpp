@@ -7,6 +7,8 @@
 #include <cmath>
 #include "coop.hpp"
 #include "code_caves.hpp"
+#include "memory.hpp"
+#include <vector>
 #pragma comment(lib, "ws2_32.lib")
 
 namespace Coop
@@ -366,22 +368,81 @@ namespace Coop
         return a;
     }
 
-    // Scans for Ellie instances and their record slot. Returns the slot or 0. Takes ~1-3 s.
+    // One pass: slot pairs (q[k] == q[k+1]) whose target object has the companion vtable.
+    // Independent of relocation timing because it never searches for a specific address.
+    struct PairScan { uint64_t vt; uint64_t slots[32]; uint64_t targets[32]; int n; };
+    static void PairScanChunk(uint64_t base, const uint8_t* d, size_t len, void* ctx)
+    {
+        auto s = (PairScan*)ctx;
+        for (size_t k = 0; k + 16 <= len; k += 8)
+        {
+            uint64_t p = *(const uint64_t*)(d + k);
+            if (p < 0x10000 || (p & 15) || p != *(const uint64_t*)(d + k + 8)) continue;
+            uint64_t vt = 0;
+            if (!SafeRead(p, &vt, 8) || vt != s->vt) continue;
+            if (s->n < 32) { s->slots[s->n] = base + k; s->targets[s->n] = p; }
+            s->n++;
+        }
+    }
+
+    // Finds the companion's record slot: a slot pair pointing at a companion-vtable object, inside a
+    // process record (the qword 0x38 bytes before the slot points into the exe). Takes ~1-2 s.
     static uint64_t FindEllieSlot()
     {
-        static uint64_t inst[16]; size_t scanned;
-        int n = FindInPlayerHeap((uint64_t)GetModuleHandleW(nullptr) + kEllieVtRva, inst, 16, &scanned);
-        for (int i = 0; i < n && i < 16; i++)
+        static PairScan ps;
+        memset(&ps, 0, sizeof(ps));
+        uint64_t lo = (uint64_t)GetModuleHandleW(nullptr);
+        auto nt = (IMAGE_NT_HEADERS*)((uint8_t*)lo + ((IMAGE_DOS_HEADER*)lo)->e_lfanew);
+        uint64_t hi = lo + nt->OptionalHeader.SizeOfImage;
+        ps.vt = lo + kEllieVtRva;
+        ForEachPlayerHeapChunk(PairScanChunk, &ps);
+        for (int i = 0; i < ps.n && i < 32; i++)
         {
-            struct R { uint64_t v; uint64_t slot; } r{ inst[i], 0 };
-            ForEachPlayerHeapChunk([](uint64_t base, const uint8_t* d, size_t len, void* ctx) {
-                auto r = (R*)ctx;
-                for (size_t k = 0; k + 16 <= len && !r->slot; k += 8)
-                    if (*(const uint64_t*)(d + k) == r->v && *(const uint64_t*)(d + k + 8) == r->v) r->slot = base + k;
-            }, &r);
-            if (r.slot) return r.slot;
+            uint64_t recVt = 0;
+            if (SafeRead(ps.slots[i] - 0x38, &recVt, 8) && recVt >= lo && recVt < hi) return ps.slots[i];
         }
         return 0;
+    }
+    // ---- Companion function gates: skip chosen engine functions when called for the companion ----
+    // Each slot detours one function. When enabled and the chosen argument (0=rcx, 1=rdx) equals the
+    // companion's current address, the call returns `ret` instead of running.
+    // shortcut: forwards only the 4 register args; only gate functions taking <= 4 integer args.
+    static std::atomic<uint64_t> s_ellieCached{0};   // refreshed every frame by Tick()
+    static std::atomic<int> s_recMode{0};            // track: 0 idle, 1 recording, 2 playing
+    struct Gate { uint64_t rva; uintptr_t tramp; int argIdx; uint64_t ret; std::atomic<bool> on; std::atomic<uint64_t> skipped; };
+    static Gate s_gates[8];
+    using Fn4 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
+
+    template <int N>
+    static uint64_t GateHook(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+    {
+        Gate& g = s_gates[N];
+        uint64_t e = s_ellieCached;
+        if (g.on && e && (g.argIdx == 0 ? a : b) == e) { g.skipped++; return g.ret; }
+        return ((Fn4)g.tramp)(a, b, c, d);
+    }
+    static void* const kGateHooks[8] = { (void*)GateHook<0>, (void*)GateHook<1>, (void*)GateHook<2>, (void*)GateHook<3>,
+                                         (void*)GateHook<4>, (void*)GateHook<5>, (void*)GateHook<6>, (void*)GateHook<7> };
+
+    // Installs (once per rva) and configures a gate. Returns the slot or -1.
+    static int GateSet(uint64_t rva, int argIdx, uint64_t ret, bool on)
+    {
+        int slot = -1;
+        for (int i = 0; i < 8; i++) if (s_gates[i].rva == rva) { slot = i; break; }
+        if (slot < 0)
+        {
+            for (int i = 0; i < 8; i++) if (!s_gates[i].rva) { slot = i; break; }
+            if (slot < 0) return -1;
+            uintptr_t addr = (uintptr_t)GetModuleHandleW(nullptr) + rva;
+            size_t len = Memory::GetInstructionSize(addr, 14);   // whole instructions covering the 14-byte jmp
+            uintptr_t tramp = len ? Memory::CreatePrologueHook(addr, 14) : 0;
+            if (!tramp) return -1;
+            s_gates[slot].tramp = tramp;
+            s_gates[slot].rva = rva;
+            Memory::DetourFunction64((void*)addr, kGateHooks[slot], (DWORD)len);
+        }
+        s_gates[slot].argIdx = argIdx; s_gates[slot].ret = ret; s_gates[slot].on = on;
+        return slot;
     }
 
     // ---- Peer link: exchange local player locator, apply the remote one to the companion ----
@@ -487,13 +548,92 @@ namespace Coop
         for (;;)
         {
             Sleep(3000);
-            if (s_peerOn && PlayerPtrAddr && !EllieAddr()) s_ellieSlot = FindEllieSlot();
+            if ((s_peerOn || s_recMode == 2) && PlayerPtrAddr && !EllieAddr()) s_ellieSlot = FindEllieSlot();
         }
+    }
+
+    // ---- Record / replay of the local player's locator: lets one PC stand in for the remote player ----
+    struct Sample { uint32_t t; float pos[3]; float rot[4]; };
+    static std::mutex s_recLock;
+    static std::vector<Sample> s_rec;          // recorded or loaded track
+    static ULONGLONG s_recT0 = 0;
+    static bool s_playLoop = false;
+    static size_t s_playIdx = 0;
+
+    static void RecordTick()
+    {
+        Sample s{};
+        if (!PlayerPtrAddr || !SafeRead(PlayerPtrAddr + kPosOffset, s.pos, sizeof(s.pos)) ||
+            !SafeRead(PlayerPtrAddr + kRotOffset, s.rot, sizeof(s.rot)) || !SaneLocator(s.pos, s.rot)) return;
+        s.t = (uint32_t)(GetTickCount64() - s_recT0);
+        std::lock_guard<std::mutex> g(s_recLock);
+        if (s_rec.size() < 200000) s_rec.push_back(s);   // ~55 min at 60 Hz
+    }
+
+    // Feeds the track into the remote-state slot exactly like received packets.
+    static void PlayTick()
+    {
+        Sample s;
+        {
+            std::lock_guard<std::mutex> g(s_recLock);
+            if (s_rec.empty()) { s_recMode = 0; return; }
+            uint32_t now = (uint32_t)(GetTickCount64() - s_recT0);
+            while (s_playIdx + 1 < s_rec.size() && s_rec[s_playIdx + 1].t <= now) s_playIdx++;
+            if (s_playIdx + 1 >= s_rec.size() && now > s_rec.back().t)
+            {
+                if (!s_playLoop) { s_recMode = 0; return; }
+                s_playIdx = 0; s_recT0 = GetTickCount64();
+            }
+            s = s_rec[s_playIdx];
+        }
+        std::lock_guard<std::mutex> g(s_remoteLock);
+        s_remote = { kMagic, kVersion, 1, s_remote.seq + 1, { s.pos[0], s.pos[1], s.pos[2] }, { s.rot[0], s.rot[1], s.rot[2], s.rot[3] } };
+        s_remoteAt = GetTickCount64();
+    }
+
+    static bool TrackSave(const char* path)
+    {
+        std::lock_guard<std::mutex> g(s_recLock);
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "wb") || !f) return false;
+        bool ok = fwrite(s_rec.data(), sizeof(Sample), s_rec.size(), f) == s_rec.size();
+        fclose(f);
+        return ok;
+    }
+
+    static bool TrackLoad(const char* path)
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "rb") || !f) return false;
+        std::vector<Sample> v;
+        Sample s;
+        while (fread(&s, sizeof(s), 1, f) == 1 && v.size() < 200000)
+            if (SaneLocator(s.pos, s.rot)) v.push_back(s);   // file is untrusted input
+        fclose(f);
+        std::lock_guard<std::mutex> g(s_recLock);
+        s_rec.swap(v);
+        return !s_rec.empty();
+    }
+
+    // Npc::Update (virtual). Skipping it for the companion stops her AI (following, combat, behaviors)
+    // while her animation keeps reacting to the locator we write. Verified on build 3817329.
+    constexpr uint64_t kNpcUpdateRva = 0x140c1e8;
+    static bool s_aiGateWanted = false;
+
+    static void SyncAiGate(bool puppeting)
+    {
+        if (puppeting == s_aiGateWanted) return;
+        s_aiGateWanted = puppeting;
+        GateSet(kNpcUpdateRva, 0, 0, puppeting);
     }
 
     // Called from the game's per-frame XInput poll (game main thread).
     static void Tick()
     {
+        s_ellieCached = EllieAddr();
+        SyncAiGate(s_peerOn || s_recMode == 2);
+        if (s_recMode == 1) RecordTick();
+        if (s_recMode == 2) { PlayTick(); ApplyRemoteToCompanion(); return; }
         if (s_peerOn)
         {
             PeerSendLocal();
@@ -592,6 +732,52 @@ namespace Coop
             }
             return;
         }
+        if (strncmp(cmd, "gate", 4) == 0)
+        {
+            // gate <rva> <argIdx 0|1> <ret> <on 0|1>  |  gates
+            unsigned long long rva = 0, ret = 0; int argIdx = 0, on = 0;
+            if (cmd[4] == ' ')
+            {
+                if (sscanf_s(cmd + 4, "%llx %d %llx %d", &rva, &argIdx, &ret, &on) != 4 || (argIdx != 0 && argIdx != 1))
+                { strcpy_s(reply, replyLen, "err usage: gate <rva> <0|1> <ret> <0|1>"); return; }
+                if (GateSet(rva, argIdx, ret, on != 0) < 0) { strcpy_s(reply, replyLen, "err gate install failed"); return; }
+            }
+            int off = sprintf_s(reply, replyLen, "gates ellie=%llx", (unsigned long long)s_ellieCached.load());
+            for (int i = 0; i < 8; i++)
+                if (s_gates[i].rva)
+                    off += sprintf_s(reply + off, replyLen - off, "\n[%d] rva=%llx arg=%d ret=%llx on=%d skipped=%llu", i, (unsigned long long)s_gates[i].rva,
+                        s_gates[i].argIdx, (unsigned long long)s_gates[i].ret, (int)s_gates[i].on.load(), (unsigned long long)s_gates[i].skipped.load());
+            return;
+        }
+        if (strncmp(cmd, "rec", 3) == 0 || strncmp(cmd, "play", 4) == 0)
+        {
+            // rec start | rec stop | rec save <name> | play <name> [loop] | play stop   (files: coop-<name>.track in the game folder)
+            char verb[16]{}, name[48]{}, extra[16]{};
+            sscanf_s(cmd, "%*s %15s %47s %15s", verb, (unsigned)sizeof(verb), name, (unsigned)sizeof(name), extra, (unsigned)sizeof(extra));
+            bool isPlay = cmd[0] == 'p';
+            auto validName = [](const char* n) { if (!*n) return false; for (; *n; n++) if (!isalnum((unsigned char)*n) && *n != '-' && *n != '_') return false; return true; };
+            char path[80];
+            if (isPlay && strcmp(verb, "stop") == 0) s_recMode = 0;
+            else if (isPlay)
+            {
+                // play <name> [loop]: name is in `verb`, loop flag in `name`
+                if (!validName(verb)) { strcpy_s(reply, replyLen, "err bad name"); return; }
+                sprintf_s(path, "coop-%s.track", verb);
+                if (!TrackLoad(path)) { strcpy_s(reply, replyLen, "err cannot load track"); return; }
+                s_playLoop = strcmp(name, "loop") == 0; s_playIdx = 0; s_recT0 = GetTickCount64(); s_recMode = 2;
+            }
+            else if (strcmp(verb, "start") == 0) { std::lock_guard<std::mutex> g(s_recLock); s_rec.clear(); s_recT0 = GetTickCount64(); s_recMode = 1; }
+            else if (strcmp(verb, "stop") == 0) s_recMode = 0;
+            else if (strcmp(verb, "save") == 0)
+            {
+                if (!validName(name)) { strcpy_s(reply, replyLen, "err bad name"); return; }
+                sprintf_s(path, "coop-%s.track", name);
+                if (!TrackSave(path)) { strcpy_s(reply, replyLen, "err save failed"); return; }
+            }
+            size_t n; { std::lock_guard<std::mutex> g(s_recLock); n = s_rec.size(); }
+            sprintf_s(reply, replyLen, "track mode=%d samples=%zu idx=%zu loop=%d", s_recMode.load(), n, s_playIdx, (int)s_playLoop);
+            return;
+        }
         if (strncmp(cmd, "net", 3) == 0)
         {
             // net start <ip> <port> | net stop | net offset <dx> <dy> <dz> | net
@@ -617,6 +803,24 @@ namespace Coop
             // ellie find | ellie | ellie force <dx> <dy> <dz> | ellie release
             const char* a = cmd + 5; while (*a == ' ') a++;
             if (strncmp(a, "find", 4) == 0) s_ellieSlot = FindEllieSlot();
+            else if (strncmp(a, "pairs", 5) == 0)
+            {
+                static PairScan ps; memset(&ps, 0, sizeof(ps));
+                ps.vt = (uint64_t)GetModuleHandleW(nullptr) + kEllieVtRva;
+                ForEachPlayerHeapChunk(PairScanChunk, &ps);
+                int off = sprintf_s(reply, replyLen, "pairs %d", ps.n);
+                for (int i = 0; i < ps.n && i < 32 && (size_t)off + 160 < replyLen; i++)
+                {
+                    uint64_t rec[4]{}; float v[3]{}; uint32_t pid = 0;
+                    SafeRead(ps.slots[i] - 0x40, rec, sizeof(rec));
+                    SafeRead(ps.targets[i] + kPosOffset, v, sizeof(v));
+                    SafeRead(ps.targets[i] + 0x98, &pid, 4);
+                    off += sprintf_s(reply + off, replyLen - off, "\nslot=%llx target=%llx id=%x pos=%.2f %.2f %.2f rec[0]=%llx rec[1]=%llx",
+                        (unsigned long long)ps.slots[i], (unsigned long long)ps.targets[i], pid, v[0], v[1], v[2],
+                        (unsigned long long)rec[0], (unsigned long long)rec[1]);
+                }
+                return;
+            }
             else if (strncmp(a, "force", 5) == 0)
             {
                 if (sscanf_s(a + 5, "%f %f %f", &s_ellieOffset[0], &s_ellieOffset[1], &s_ellieOffset[2]) != 3) { strcpy_s(reply, replyLen, "err usage: ellie force dx dy dz"); return; }
@@ -828,6 +1032,8 @@ namespace Coop
             bool ok = port >= 1024 && port <= 65535 && PeerStart(ip, (uint16_t)port);
             LOG(L"Coop: peer %s:%u autostart %s\n", wip, port, ok ? L"ok" : L"FAILED");
         }
+        // Patch Npc::Update before any game thread runs it; toggled later without re-patching.
+        LOG(L"Coop: AI gate slot %d\n", GateSet(kNpcUpdateRva, 0, 0, false));
         HANDLE watch = CreateThread(nullptr, 0, CompanionWatchThread, nullptr, 0, nullptr);
         if (watch) SetThreadPriority(watch, THREAD_PRIORITY_BELOW_NORMAL);
         LOG(L"Coop: control server on 127.0.0.1:%u\n", kControlPort);

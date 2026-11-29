@@ -23,6 +23,7 @@ namespace Memory
     void CallFunction32(void* src, void* dst, int len);
     void CallFunction64(void* pSource, void* pDestination, DWORD dwLen);
     static uint8_t cavePad[MAX_CAVE_SIZE]{};
+    size_t GetInstructionSize(uint64_t Address, size_t MinSize);
     uintptr_t CreatePrologueHook(const uintptr_t address, const int min_instruction_size);
     uintptr_t CreateCodeCaveBlockX64(const void* data, const uintptr_t retaddr, const size_t data_size);
     HMODULE GetThisDllHandle();

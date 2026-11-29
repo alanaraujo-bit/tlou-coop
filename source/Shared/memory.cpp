@@ -162,7 +162,7 @@ namespace Memory
     }
 
     // https://github.com/GoldHEN/GoldHEN_Plugins_SDK/blob/bcea3c7ef01dac6d7f9f49ebf9e90fe66d86f5f7/source/Detour.c#L26-L41
-    static size_t GetInstructionSize(uint64_t Address, size_t MinSize)
+    size_t GetInstructionSize(uint64_t Address, size_t MinSize)
     {
         size_t InstructionSize = 0;
 
