@@ -467,6 +467,9 @@ const char* ScriptPrintWarn_CC(const char* ret, const char* fmt, ...)
 }
 
 uint64_t PlayerPtrAddr = 0;
+// Ring of every object this handle resolver returns; the coop module scans it to find actors.
+uint64_t ResolvedObjRing[1024]{};
+uint32_t ResolvedObjRingIdx = 0;
 void __attribute__((naked)) GetPlayerPtrAddr_CC()
 {
     __asm
@@ -474,6 +477,18 @@ void __attribute__((naked)) GetPlayerPtrAddr_CC()
         CMP[RCX + 0x98], EDX;
         CMOVZ RAX, RCX;
         MOV[PlayerPtrAddr],RAX;
+        // LTCG callers may keep live values in volatile registers, so preserve everything we touch.
+        PUSH R10;
+        PUSH R11;
+        PUSHFQ;
+        MOV R10D, DWORD PTR[ResolvedObjRingIdx];
+        AND R10D, 1023;
+        LEA R11, [ResolvedObjRing];
+        MOV QWORD PTR[R11 + R10 * 8], RAX;
+        INC DWORD PTR[ResolvedObjRingIdx];
+        POPFQ;
+        POP R11;
+        POP R10;
         RET;
     }
 }

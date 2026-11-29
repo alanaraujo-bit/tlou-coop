@@ -25,6 +25,8 @@ extern uint64_t GivePlayerWeapon_SubReturn;
 extern uint64_t GivePlayerWeapon_EntryReturn;
 extern uint64_t GivePlayerWeapon_EntryHeaderReturn;
 extern uint64_t PlayerPtrAddr;
+extern uint64_t ResolvedObjRing[1024];
+extern uint32_t ResolvedObjRingIdx;
 extern uint64_t ActiveTaskDisplayAddr;
 extern uint64_t ActiveTaskDisplayReturnAddr;
 extern uint64_t DebugPrint_WindowContext;
