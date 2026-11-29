@@ -500,11 +500,11 @@ namespace Coop
     // ---- Peer link: exchange local player locator, apply the remote one to the companion ----
     constexpr uint64_t kRotOffset = 0x1c0;          // quaternion (x,y,z,w) following the position
     constexpr uint32_t kMagic = 0x4F434C54;         // "TLCO"
-    constexpr uint16_t kVersion = 2;               // v2: + flags (bit0 crouched)
+    constexpr uint16_t kVersion = 3;               // v2: + flags (bit0 crouched); v3: + task name
     constexpr ULONGLONG kRemoteStaleMs = 500;
 
 #pragma pack(push, 1)
-    struct StatePacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; float pos[3]; float rot[4]; uint32_t flags; };
+    struct StatePacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; float pos[3]; float rot[4]; uint32_t flags; char task[48]; };
     constexpr uint32_t kFlagCrouched = 1;
     constexpr uint64_t kCrouchedOffset = 0x4a38;    // Player: 1 while crouched (build 3817329)
 #pragma pack(pop)
@@ -540,6 +540,9 @@ namespace Coop
             // Trust boundary: only the configured peer, exact size, known magic/version, sane floats.
             if (n != sizeof(pk) || from.sin_addr.s_addr != s_peerAddr.sin_addr.s_addr || pk.magic != kMagic ||
                 pk.version != kVersion || !SaneLocator(pk.pos, pk.rot)) { s_rejected++; continue; }
+            // Task name is display-only text from the network: force termination and printable chars.
+            pk.task[sizeof(pk.task) - 1] = 0;
+            for (char& ch : pk.task) if (ch && (ch < 32 || ch > 126)) ch = '?';
             std::lock_guard<std::mutex> g(s_remoteLock);
             if ((int32_t)(pk.seq - s_remote.seq) > 0 || GetTickCount64() - s_remoteAt > kRemoteStaleMs)
             {
@@ -548,14 +551,14 @@ namespace Coop
         }
     }
 
-    static bool PeerStart(const char* ip, uint16_t port)
+    static bool PeerStart(const char* ip, uint16_t port, uint16_t localPort = 0)
     {
         if (s_peerOn) return true;
         sockaddr_in peer{}; peer.sin_family = AF_INET; peer.sin_port = htons(port);
         if (inet_pton(AF_INET, ip, &peer.sin_addr) != 1) return false;
         SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s == INVALID_SOCKET) return false;
-        sockaddr_in local{}; local.sin_family = AF_INET; local.sin_port = htons(port);
+        sockaddr_in local{}; local.sin_family = AF_INET; local.sin_port = htons(localPort ? localPort : port);
         // Loopback peers only need loopback; a remote peer needs the LAN/internet interface.
         local.sin_addr.s_addr = (peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY);
         if (bind(s, (sockaddr*)&local, sizeof(local)) != 0) { closesocket(s); return false; }
@@ -574,7 +577,9 @@ namespace Coop
 
     static void PeerSendLocal()
     {
-        StatePacket pk{ kMagic, kVersion, 1, ++s_sendSeq, {}, {}, 0 };
+        StatePacket pk{ kMagic, kVersion, 1, ++s_sendSeq, {}, {}, 0, {} };
+        memcpy(pk.task, CoopTaskName, sizeof(pk.task));
+        pk.task[sizeof(pk.task) - 1] = 0;
         uint8_t crouched = 0;
         if (PlayerPtrAddr && SafeRead(PlayerPtrAddr + kCrouchedOffset, &crouched, 1) && crouched == 1) pk.flags |= kFlagCrouched;
         if (!PlayerPtrAddr || !SafeRead(PlayerPtrAddr + kPosOffset, pk.pos, sizeof(pk.pos)) ||
@@ -695,7 +700,7 @@ namespace Coop
     }
 
     // ---- Record / replay of the local player's locator: lets one PC stand in for the remote player ----
-    struct Sample { uint32_t t; float pos[3]; float rot[4]; uint32_t flags; };
+    struct Sample { uint32_t t; float pos[3]; float rot[4]; uint32_t flags; char task[48]; };
     static std::mutex s_recLock;
     static std::vector<Sample> s_rec;          // recorded or loaded track
     static ULONGLONG s_recT0 = 0;
@@ -731,7 +736,8 @@ namespace Coop
             s = s_rec[s_playIdx];
         }
         std::lock_guard<std::mutex> g(s_remoteLock);
-        s_remote = { kMagic, kVersion, 1, s_remote.seq + 1, { s.pos[0], s.pos[1], s.pos[2] }, { s.rot[0], s.rot[1], s.rot[2], s.rot[3] }, s.flags };
+        s_remote = { kMagic, kVersion, 1, s_remote.seq + 1, { s.pos[0], s.pos[1], s.pos[2] }, { s.rot[0], s.rot[1], s.rot[2], s.rot[3] }, s.flags, {} };
+        memcpy(s_remote.task, CoopTaskName, sizeof(s_remote.task));   // replay = same task
         s_remoteAt = GetTickCount64();
     }
 
@@ -909,9 +915,40 @@ namespace Coop
         SetEvent(s_jobDone);
     }
 
+    // On-screen co-op status line (top-left), refreshed twice a second.
+    static void UpdateStatusLine()
+    {
+        static ULONGLONG last = 0;
+        ULONGLONG now = GetTickCount64();
+        if (now - last < 500) return;
+        last = now;
+        if (!s_peerOn && s_recMode != 2) { CoopStatusText[0] = 0; return; }
+        StatePacket r; ULONGLONG at;
+        { std::lock_guard<std::mutex> g(s_remoteLock); r = s_remote; at = s_remoteAt; }
+        const char* role = s_autoBecome ? "Ellie" : "Joel";
+        if (!at || now - at > 2000)
+        {
+            sprintf_s(CoopStatusText, "CO-OP (%s): aguardando parceiro...", role);
+            CoopStatusColor = 0xff40d0ff;   // amber (ABGR)
+            return;
+        }
+        bool sameTask = !r.task[0] || !CoopTaskName[0] || strcmp(r.task, CoopTaskName) == 0;
+        if (sameTask)
+        {
+            sprintf_s(CoopStatusText, "CO-OP (%s): conectado | %s%s", role, CoopTaskName, EllieAddr() ? "" : " | companheira nao encontrada");
+            CoopStatusColor = 0xff80ff80;   // green
+        }
+        else
+        {
+            sprintf_s(CoopStatusText, "CO-OP (%s): TRECHO DIFERENTE! voce: %s | parceiro: %s", role, CoopTaskName, r.task);
+            CoopStatusColor = 0xff5050ff;   // red
+        }
+    }
+
     // Called from the game's per-frame XInput poll (game main thread).
     static void Tick()
     {
+        UpdateStatusLine();
         RunGameThreadJob();
         RunPendingNatives();
         s_ellieCached = EllieAddr();
@@ -940,6 +977,14 @@ namespace Coop
     static void Handle(const char* cmd, char* reply, size_t replyLen)
     {
         if (strncmp(cmd, "ping", 4) == 0) { strcpy_s(reply, replyLen, "pong"); return; }
+        if (strncmp(cmd, "label", 5) == 0)
+        {
+            // label <text> | label  (clears): big text on the game screen
+            const char* t = cmd + 5; while (*t == ' ') t++;
+            strncpy_s(CoopOverlayText, t, _TRUNCATE);
+            strcpy_s(reply, replyLen, "ok");
+            return;
+        }
         if (strncmp(cmd, "base", 4) == 0) { sprintf_s(reply, replyLen, "%llx", (unsigned long long)GetModuleHandleW(nullptr)); return; }
         if (strncmp(cmd, "stats", 5) == 0)
         {
@@ -1362,9 +1407,12 @@ namespace Coop
             const char* a = cmd + 3; while (*a == ' ') a++;
             if (strncmp(a, "start", 5) == 0)
             {
-                char ip[64]{}; unsigned port = 0;
-                if (sscanf_s(a + 5, "%63s %u", ip, (unsigned)sizeof(ip), &port) != 2 || port < 1024 || port > 65535 || !PeerStart(ip, (uint16_t)port))
-                { strcpy_s(reply, replyLen, "err usage: net start <ipv4> <port 1024-65535> (or bind failed)"); return; }
+                // net start <ip> <port> [localport]: localport differs only when both ends share one machine (tests)
+                char ip[64]{}; unsigned port = 0, lport = 0;
+                int got = sscanf_s(a + 5, "%63s %u %u", ip, (unsigned)sizeof(ip), &port, &lport);
+                bool portsOk = got >= 2 && port >= 1024 && port <= 65535 && (got < 3 || (lport >= 1024 && lport <= 65535));
+                if (!portsOk || !PeerStart(ip, (uint16_t)port, (uint16_t)(got == 3 ? lport : 0)))
+                { strcpy_s(reply, replyLen, "err usage: net start <ipv4> <port 1024-65535> [localport] (or bind failed)"); return; }
             }
             else if (strncmp(a, "stop", 4) == 0) PeerStop();
             else if (strncmp(a, "offset", 6) == 0) sscanf_s(a + 6, "%f %f %f", &s_applyOffset[0], &s_applyOffset[1], &s_applyOffset[2]);

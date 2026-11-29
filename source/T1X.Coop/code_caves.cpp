@@ -498,6 +498,10 @@ uint64_t ActiveTaskDisplayReturnAddr = 0;
 
 struct TaskManager::ActiveTaskData TaskData{};
 bool TestTextPrintV = false;
+char CoopOverlayText[96]{};
+char CoopStatusText[160]{};
+uint32_t CoopStatusColor = 0xff80ff80;
+char CoopTaskName[48]{};
 bool ShowPlayerPos = false;
 
 void __attribute__((naked)) ActiveTaskDisplay_CC()
@@ -523,9 +527,22 @@ void MyDebugPrintFunction(uintptr_t window_context)
 {
     if (TaskData.formatted_size != 0 && TaskData.text_buffer[0] != 0)
     {
+        // Coop: keep the current task name (text before the first space) for the peer link.
+        char name[sizeof(CoopTaskName)]{};
+        for (size_t i = 0; i < sizeof(name) - 1 && TaskData.text_buffer[i] > ' ' && TaskData.text_buffer[i] < 127; i++) name[i] = TaskData.text_buffer[i];
+        if (name[0]) memcpy(CoopTaskName, name, sizeof(name));
         // TextPrintV(window_context, 50., 620., 0.8, 0.8, 0xc0e0e0e0, "Task callback: 0x%016llx\nBuffer size: %lli\nFormatted size: %lli\nFormatted String: %s\n\n", pointer->unk_callback, pointer->buffer_size, pointer->formatted_size, pointer->text_buffer);
         TextPrintV(window_context, 50., 667., 0.8, 0.8, 0xc0e0e0e0, TaskData.text_buffer);
         memset(&TaskData, 0, sizeof(TaskData));
+    }
+    if (CoopStatusText[0])
+    {
+        TextPrintV(window_context, 50., 80., 0.8, 0.8, CoopStatusColor, "%s", CoopStatusText);
+    }
+    if (CoopOverlayText[0])
+    {
+        // Coop: large on-screen label for tests the person watches.
+        TextPrintV(window_context, 60., 300., 3.0, 3.0, 0xff40ffff, "%s", CoopOverlayText);
     }
     if (TestTextPrintV)
     {
