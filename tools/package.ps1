@@ -1,4 +1,4 @@
-# Builds dist\TLOU-Coop-v0.zip: loader, mod, ini template and the PT-BR readme.
+# Builds dist\TLOU-Coop-v0.3.zip: loader, mod, ini template and the PT-BR readme.
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path $repo 'dist\TLOU-Coop'
 Remove-Item -Recurse -Force (Join-Path $repo 'dist') -ErrorAction SilentlyContinue
@@ -21,7 +21,8 @@ AutoStart = 1
 ; host = joga de Joel, companion = joga de Ellie
 Role = host
 "@
-Compress-Archive -Path "$out\*" -DestinationPath (Join-Path $repo 'dist\TLOU-Coop-v0.zip') -Force
+Compress-Archive -Path "$out\*" -DestinationPath (Join-Path $repo 'dist\TLOU-Coop-v0.3.zip') -Force
 Get-ChildItem (Join-Path $repo 'dist') -Recurse | Select-Object FullName, Length
+
 
 
