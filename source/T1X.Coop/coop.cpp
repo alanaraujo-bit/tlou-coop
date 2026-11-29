@@ -524,15 +524,17 @@ namespace Coop
     // ---- Peer link: exchange local player locator, apply the remote one to the companion ----
     constexpr uint64_t kRotOffset = 0x1c0;          // quaternion (x,y,z,w) following the position
     constexpr uint32_t kMagic = 0x4F434C54;         // "TLCO"
-    constexpr uint16_t kVersion = 3;               // v2: + flags (bit0 crouched); v3: + task name
+    constexpr uint16_t kVersion = 4;               // v2: flags (bit0 crouched); v3: task name; v4: health
     constexpr ULONGLONG kRemoteStaleMs = 500;
 
 #pragma pack(push, 1)
-    struct StatePacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; float pos[3]; float rot[4]; uint32_t flags; char task[48]; };
+    struct StatePacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; float pos[3]; float rot[4]; uint32_t flags; char task[48]; int32_t health; };
     constexpr uint32_t kFlagCrouched = 1;
     constexpr uint64_t kCrouchedOffset = 0x4a38;    // Player: 1 while crouched (build 3817329)
 #pragma pack(pop)
 
+    // Local player health (get-player-health native), sampled on the game thread by Tick().
+    static int32_t s_localHealth = 100;
     static SOCKET s_peerSock = INVALID_SOCKET;
     static sockaddr_in s_peerAddr{};
     static std::atomic<bool> s_peerOn{false};
@@ -601,7 +603,7 @@ namespace Coop
 
     static void PeerSendLocal()
     {
-        StatePacket pk{ kMagic, kVersion, 1, ++s_sendSeq, {}, {}, 0, {} };
+        StatePacket pk{ kMagic, kVersion, 1, ++s_sendSeq, {}, {}, 0, {}, s_localHealth };
         memcpy(pk.task, CoopTaskName, sizeof(pk.task));
         pk.task[sizeof(pk.task) - 1] = 0;
         uint8_t crouched = 0;
@@ -724,7 +726,7 @@ namespace Coop
     }
 
     // ---- Record / replay of the local player's locator: lets one PC stand in for the remote player ----
-    struct Sample { uint32_t t; float pos[3]; float rot[4]; uint32_t flags; char task[48]; };
+    struct Sample { uint32_t t; float pos[3]; float rot[4]; uint32_t flags; char task[48]; int32_t health; };
     static std::mutex s_recLock;
     static std::vector<Sample> s_rec;          // recorded or loaded track
     static ULONGLONG s_recT0 = 0;
@@ -760,7 +762,7 @@ namespace Coop
             s = s_rec[s_playIdx];
         }
         std::lock_guard<std::mutex> g(s_remoteLock);
-        s_remote = { kMagic, kVersion, 1, s_remote.seq + 1, { s.pos[0], s.pos[1], s.pos[2] }, { s.rot[0], s.rot[1], s.rot[2], s.rot[3] }, s.flags, {} };
+        s_remote = { kMagic, kVersion, 1, s_remote.seq + 1, { s.pos[0], s.pos[1], s.pos[2] }, { s.rot[0], s.rot[1], s.rot[2], s.rot[3] }, s.flags, {}, 100 };
         memcpy(s_remote.task, CoopTaskName, sizeof(s_remote.task));   // replay = same task
         s_remoteAt = GetTickCount64();
     }
@@ -939,6 +941,27 @@ namespace Coop
         SetEvent(s_jobDone);
     }
 
+    // Samples local health twice a second (game thread). Only get-player-health is used:
+    // get-player-max-health crashed the game when called without arguments.
+    static void SampleLocalHealth()
+    {
+        static ULONGLONG last = 0; static uintptr_t fn = 0; static bool looked = false;
+        ULONGLONG now = GetTickCount64();
+        if (now - last < 500 || !PlayerPtrAddr) return;
+        last = now;
+        if (!looked)
+        {
+            looked = true;
+            uintptr_t entry = ScriptManager_LookupClass ? ScriptManager_LookupClass(SID("get-player-health"), 0) : 0;
+            if (!entry || !SafeRead(entry + 8, &fn, 8)) fn = 0;
+        }
+        if (!fn) return;
+        uint64_t ret = 0;
+        ((void (*)(uint64_t*, uint32_t, uint64_t*))fn)(&ret, 0, nullptr);
+        int32_t h = (int32_t)(uint32_t)ret;
+        if (h >= -1000 && h <= 100000) s_localHealth = h;
+    }
+
     // On-screen co-op status line (top-left), refreshed twice a second.
     static void UpdateStatusLine()
     {
@@ -959,8 +982,15 @@ namespace Coop
         bool sameTask = !r.task[0] || !CoopTaskName[0] || strcmp(r.task, CoopTaskName) == 0;
         if (sameTask)
         {
-            sprintf_s(CoopStatusText, "CO-OP (%s): conectado | %s%s", role, CoopTaskName, EllieAddr() ? "" : " | companheira nao encontrada");
-            CoopStatusColor = 0xff80ff80;   // green
+            if (r.health <= 0)
+            {
+                sprintf_s(CoopStatusText, "CO-OP (%s): PARCEIRO CAIU! | %s", role, CoopTaskName);
+                CoopStatusColor = 0xff5050ff;   // red
+                return;
+            }
+            sprintf_s(CoopStatusText, "CO-OP (%s): conectado | vida do parceiro: %d | %s%s", role, (int)r.health, CoopTaskName,
+                EllieAddr() ? "" : " | companheira nao encontrada");
+            CoopStatusColor = r.health < 30 ? 0xff40d0ff : 0xff80ff80;   // amber when low, else green
         }
         else
         {
@@ -972,6 +1002,7 @@ namespace Coop
     // Called from the game's per-frame XInput poll (game main thread).
     static void Tick()
     {
+        SampleLocalHealth();
         UpdateStatusLine();
         RunGameThreadJob();
         RunPendingNatives();

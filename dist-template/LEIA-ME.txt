@@ -9,8 +9,9 @@ O QUE FAZ
 - Um texto no canto superior esquerdo mostra o estado do co-op:
     verde    = conectado, mesmo trecho
     amarelo  = aguardando o parceiro (sem pacotes há mais de 2 s)
-    vermelho = TRECHO DIFERENTE (mostra o seu e o do parceiro)
-- AINDA NÃO sincroniza: inimigos, progresso, agachar/mirar/atirar, mortes.
+    vermelho = TRECHO DIFERENTE (mostra o seu e o do parceiro) ou PARCEIRO CAIU
+  O texto também mostra a vida do parceiro (fica amarelo com vida baixa).
+- AINDA NÃO sincroniza: inimigos, progresso, agachar/mirar/atirar.
   No PC do companion, o host aparece com o modelo da Ellie (não do Joel).
 
 INSTALAÇÃO (nos dois PCs)
@@ -40,3 +41,4 @@ Apague winmm.dll, T1X.Coop.asi, T1X.Coop.ini, T1X.Coop.log e coop-*.track da pas
 SEGURANÇA
 O mod só aceita pacotes do IP configurado em PeerIP e ignora qualquer outro.
 Não deixem a porta aberta no roteador se não estiverem jogando.
+
