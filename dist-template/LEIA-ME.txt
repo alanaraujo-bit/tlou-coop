@@ -42,3 +42,4 @@ SEGURANÇA
 O mod só aceita pacotes do IP configurado em PeerIP e ignora qualquer outro.
 Não deixem a porta aberta no roteador se não estiverem jogando.
 
+
