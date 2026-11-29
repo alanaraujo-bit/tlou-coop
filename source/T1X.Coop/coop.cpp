@@ -286,7 +286,7 @@ namespace Coop
              p = (uint8_t*)mbi.BaseAddress + mbi.RegionSize)
         {
             if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mbi.Protect & PAGE_READWRITE)) continue;
-            if (t_scanAllMemory && (mbi.Type != MEM_PRIVATE || mbi.RegionSize > (1ull << 32))) continue;
+            if (t_scanAllMemory && (mbi.Type != MEM_PRIVATE || mbi.RegionSize > (1ull << 35))) continue;
             if (!buf) return 0;
             for (size_t o = 0; o < mbi.RegionSize; o += kBuf)
             {
@@ -425,8 +425,11 @@ namespace Coop
             t_scanAllMemory = false;
             for (int i = 0; i < ps.n && i < 32; i++)
             {
-                uint64_t recVt = 0;
-                if (SafeRead(ps.slots[i] - 0x38, &recVt, 8) && recVt >= lo && recVt < hi)
+                // Process-table records start 0x40 before the slot with a header whose top byte is 0x7f
+                // (e.g. 7f00000200000580). The qword at -0x38 varies (exe vtable or heap pointer).
+                uint64_t recHdr = 0;
+                (void)lo; (void)hi;
+                if (SafeRead(ps.slots[i] - 0x40, &recHdr, 8) && (recHdr >> 56) == 0x7f)
                 {
                     s_actorHeapHint = ps.slots[i];   // remember which allocation holds actors
                     return ps.slots[i];
@@ -864,6 +867,8 @@ namespace Coop
 
     static void StartBecomeEllie()
     {
+        // The current (Joel) player lives in the actor heap; remember it before the respawn moves the player.
+        if (PlayerPtrAddr && !s_actorHeapHint) s_actorHeapHint = PlayerPtrAddr;
         { std::lock_guard<std::mutex> g(s_pendingLock); strcpy_s(s_pendingLook, "t1x-ellie-costume-01"); }
         s_respawnDone = false;
         HoldPad(kDevMenuCombo, 400);
@@ -1360,6 +1365,27 @@ namespace Coop
             uint64_t ret = 0;
             ((Native_t)fn)(&ret, (uint32_t)argc, argv);
             sprintf_s(reply, replyLen, "%s(%d args) -> %llx", name, argc, (unsigned long long)ret);
+            return;
+        }
+        if (strncmp(cmd, "devflags", 8) == 0)
+        {
+            if (!RunOnGameThread(cmd, reply, replyLen)) strcpy_s(reply, replyLen, "err game thread did not run the job");
+            return;
+        }
+        if (strncmp(cmd, "gt:devflags", 11) == 0)
+        {
+            // devflags [hexoff value]: engine debug-settings object (getter rva 0x3dd86c(0,0)); show/set a byte
+            using Getter_t = uint8_t* (*)(uint64_t, uint64_t);
+            uint8_t* obj = ((Getter_t)((uintptr_t)GetModuleHandleW(nullptr) + 0x3dd86c))(0, 0);
+            unsigned off = 0, val = 0;
+            if (obj && sscanf_s(cmd + 11, "%x %u", &off, &val) == 2 && off < 0x10000)
+            {
+                uint8_t b = (uint8_t)val; SIZE_T w;
+                WriteProcessMemory(GetCurrentProcess(), obj + off, &b, 1, &w);
+            }
+            uint8_t f[4]{};
+            if (obj) { SafeRead((uint64_t)obj + 0x3ef3, &f[0], 1); SafeRead((uint64_t)obj + 0x3f2f, &f[1], 1); SafeRead((uint64_t)obj + 0x3f3d, &f[2], 1); }
+            sprintf_s(reply, replyLen, "devobj=%p onDisc(3ef3)=%u 3f2f=%u 3f3d=%u", obj, f[0], f[1], f[2]);
             return;
         }
         if (strncmp(cmd, "gt:native?", 10) == 0)
