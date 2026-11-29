@@ -24,3 +24,4 @@ Role = host
 Compress-Archive -Path "$out\*" -DestinationPath (Join-Path $repo 'dist\TLOU-Coop-v0.zip') -Force
 Get-ChildItem (Join-Path $repo 'dist') -Recurse | Select-Object FullName, Length
 
+

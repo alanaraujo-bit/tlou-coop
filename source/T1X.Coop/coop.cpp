@@ -578,6 +578,60 @@ namespace Coop
         if (sendto(s_peerSock, (const char*)&pk, sizeof(pk), 0, (sockaddr*)&s_peerAddr, sizeof(s_peerAddr)) == sizeof(pk)) s_sent++;
     }
 
+    // Puppet mode 1 ("move"): AI stays on and the companion is steered with the script native
+    // npc-move-to, so walking/running/turning come from her own animation system. Far drift teleports.
+    static std::atomic<int> s_puppetMode{1};          // 0 teleport (AI gated), 1 move-to (AI on)
+    static ULONGLONG s_lastMoveCmd = 0;
+    static float s_lastRemotePos[3]{}; static ULONGLONG s_lastRemoteT = 0; static float s_remoteSpeed = 0;
+    static std::atomic<uint64_t> s_moveCmds{0}, s_teleports{0};
+
+    static void CallMoveTo(const float pos[3], const float rot[4], int speed)
+    {
+        alignas(16) static float bf[20];
+        memset(bf, 0, sizeof(bf));
+        ((uint32_t*)bf)[0] = ((uint32_t*)bf)[1] = 0x7fcccccc;   // world-space binding
+        bf[11] = 1.0f;
+        bf[12] = pos[0]; bf[13] = pos[1]; bf[14] = pos[2];
+        bf[16] = rot[0]; bf[17] = rot[1]; bf[18] = rot[2]; bf[19] = rot[3];
+        static uintptr_t fn = 0;
+        if (!fn)
+        {
+            uintptr_t entry = ScriptManager_LookupClass ? ScriptManager_LookupClass(SID("npc-move-to"), 0) : 0;
+            if (!entry || !SafeRead(entry + 8, &fn, 8)) { fn = 0; return; }
+        }
+        uint64_t argv[8] = { SID("ellie"), (uint64_t)bf, (uint64_t)speed, 0, SID("none"), 0, 0, 0 };
+        uint64_t ret = 0;
+        ((void (*)(uint64_t*, uint32_t, uint64_t*))fn)(&ret, 8, argv);
+        s_moveCmds++;
+    }
+
+    static void ApplyRemoteMoveTo(const StatePacket& r, uint64_t e)
+    {
+        ULONGLONG now = GetTickCount64();
+        if (s_lastRemoteT && now > s_lastRemoteT)
+        {
+            float dx = r.pos[0] - s_lastRemotePos[0], dz = r.pos[2] - s_lastRemotePos[2];
+            float v = sqrtf(dx * dx + dz * dz) * 1000.0f / (float)(now - s_lastRemoteT);
+            s_remoteSpeed = s_remoteSpeed * 0.7f + v * 0.3f;   // smoothed m/s
+        }
+        memcpy(s_lastRemotePos, r.pos, sizeof(s_lastRemotePos)); s_lastRemoteT = now;
+        if (now - s_lastMoveCmd < 250) return;
+        s_lastMoveCmd = now;
+        float cur[3];
+        if (!SafeRead(e + kPosOffset, cur, sizeof(cur))) return;
+        float dx = r.pos[0] - cur[0], dy = r.pos[1] - cur[1], dz = r.pos[2] - cur[2];
+        if (dx * dx + dy * dy + dz * dz > 8.0f * 8.0f)
+        {
+            SIZE_T w;   // too far behind (or a different floor): snap
+            WriteProcessMemory(GetCurrentProcess(), (LPVOID)(e + kPosOffset), r.pos, sizeof(r.pos), &w);
+            WriteProcessMemory(GetCurrentProcess(), (LPVOID)(e + kRotOffset), r.rot, sizeof(r.rot), &w);
+            s_teleports++;
+            return;
+        }
+        int speed = s_remoteSpeed < 1.6f ? 0 : (s_remoteSpeed < 3.2f ? 1 : 2);
+        CallMoveTo(r.pos, r.rot, speed);
+    }
+
     static void ApplyRemoteToCompanion()
     {
         StatePacket r;
@@ -588,6 +642,13 @@ namespace Coop
         }
         uint64_t e = EllieAddr();
         if (!e) return;
+        if (s_puppetMode == 1)
+        {
+            StatePacket shifted = r;
+            for (int i = 0; i < 3; i++) shifted.pos[i] += s_applyOffset[i];
+            ApplyRemoteMoveTo(shifted, e);
+            return;
+        }
         float p[3] = { r.pos[0] + s_applyOffset[0], r.pos[1] + s_applyOffset[1], r.pos[2] + s_applyOffset[2] };
         SIZE_T w;
         WriteProcessMemory(GetCurrentProcess(), (LPVOID)(e + kPosOffset), p, sizeof(p), &w);
@@ -823,7 +884,7 @@ namespace Coop
         RunGameThreadJob();
         RunPendingNatives();
         s_ellieCached = EllieAddr();
-        SyncAiGate(s_peerOn || s_recMode == 2);
+        SyncAiGate((s_peerOn || s_recMode == 2) && s_puppetMode == 0);
         if (s_recMode == 1) RecordTick();
         if (s_recMode == 2) { PlayTick(); ApplyRemoteToCompanion(); return; }
         if (s_peerOn)
@@ -1255,6 +1316,14 @@ namespace Coop
             sprintf_s(reply, replyLen, "track mode=%d samples=%zu idx=%zu loop=%d", s_recMode.load(), n, s_playIdx, (int)s_playLoop);
             return;
         }
+        if (strncmp(cmd, "puppet", 6) == 0)
+        {
+            // puppet <0 teleport|1 move-to> | puppet
+            int m = -1;
+            if (sscanf_s(cmd + 6, "%d", &m) == 1 && (m == 0 || m == 1)) s_puppetMode = m;
+            sprintf_s(reply, replyLen, "puppet mode=%d moveCmds=%llu teleports=%llu remoteSpeed=%.2f", s_puppetMode.load(), (unsigned long long)s_moveCmds.load(), (unsigned long long)s_teleports.load(), s_remoteSpeed);
+            return;
+        }
         if (strncmp(cmd, "net", 3) == 0)
         {
             // net start <ip> <port> | net stop | net offset <dx> <dy> <dz> | net
@@ -1506,6 +1575,7 @@ namespace Coop
         wchar_t role[32]{};
         GetPrivateProfileStringW(L"Coop", L"Role", L"host", role, 32, ini);
         s_autoBecome = _wcsicmp(role, L"companion") == 0;
+        s_puppetMode = GetPrivateProfileIntW(L"Coop", L"PuppetMode", 1, ini) ? 1 : 0;
         LOG(L"Coop: role %s\n", s_autoBecome ? L"companion (plays Ellie)" : L"host (plays Joel)");
         if (GetPrivateProfileIntW(L"Coop", L"AutoStart", 0, ini) && wip[0])
         {

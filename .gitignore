@@ -2,3 +2,4 @@ out/
 build/
 *.log
 dist/
+backup-*.reg
