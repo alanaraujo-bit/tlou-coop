@@ -5,7 +5,8 @@ param(
     [string]$Task = '',                             # task name to advertise ('' = copy from first received packet)
     [int]$Seconds = 20,
     [switch]$Loop,
-    [int]$Health = 100
+    [int]$Health = 100,
+    [string]$Static = ''                           # 'x,y,z': hold this position instead of the track (screenshots)
 )
 # Separate-process stand-in for the remote player: replays a recorded track as StatePacket v3 over real UDP
 # and counts the packets the game sends back. Exercises the same path a second PC would.
@@ -29,6 +30,7 @@ while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
     [BitConverter]::GetBytes([uint16]1).CopyTo($pkt, 6)
     $seq++; [BitConverter]::GetBytes([uint32]$seq).CopyTo($pkt, 8)
     [Array]::Copy($bytes, $off + 4, $pkt, 12, 32)          # pos(3) rot(4) flags(1)
+    if ($Static) { $sp = $Static -split ','; for ($k = 0; $k -lt 3; $k++) { [BitConverter]::GetBytes([single][double]::Parse($sp[$k], [Globalization.CultureInfo]::InvariantCulture)).CopyTo($pkt, 12 + 4 * $k) } }
     $name = if ($Task) { $Task } else { $partnerTask }
     $nb = [Text.Encoding]::ASCII.GetBytes($name); [Array]::Copy($nb, 0, $pkt, 44, [Math]::Min(47, $nb.Length))
     [BitConverter]::GetBytes([int32]$Health).CopyTo($pkt, 92)
@@ -48,4 +50,5 @@ while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
 }
 $udp.Close()
 "fakepeer: sent=$sent received=$recv lastGamePos=$lastRemote gameTask=$partnerTask gameHealth=$gameHealth"
+
 

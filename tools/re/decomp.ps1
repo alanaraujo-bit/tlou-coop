@@ -1,12 +1,17 @@
 param([Parameter(Mandatory)][string[]]$Targets, [int]$MaxLines = 200)
 # Decompiles functions with Ghidra headless. Target: "rva:<hex>" or an exact string the function references.
-$q = 'C:\Tools\ghidra-proj\q-decomp.txt'
+# Env: GHIDRA_DIR (Ghidra install), GHIDRA_PROJ (project folder holding project 'tlou' with tlou-i.exe), JAVA_HOME (JDK 25+).
+$gh = if ($env:GHIDRA_DIR) { $env:GHIDRA_DIR } else { 'C:\Tools\ghidra_12.2_PUBLIC' }
+$proj = if ($env:GHIDRA_PROJ) { $env:GHIDRA_PROJ } else { 'C:\Tools\ghidra-proj' }
+$scripts = Join-Path $PSScriptRoot 'ghidra'
+$q = Join-Path $proj 'q-decomp.txt'
 Set-Content $q $Targets
-New-Item -ItemType File -Force C:\Tools\ghidra-proj\empty.txt | Out-Null
+New-Item -ItemType File -Force (Join-Path $proj 'empty.txt') | Out-Null
 $env:GHIDRA_HEADLESS_MAXMEM = '12G'
-$env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-25.0.5.103-hotspot'
+if (-not $env:JAVA_HOME) { throw 'Set JAVA_HOME to a JDK 25+' }
 $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
 # stdin must be a real file: an inherited closed stdin kills the JVM when the decompiler starts.
-$p = Start-Process -FilePath 'C:\Tools\ghidra_12.2_PUBLIC\support\analyzeHeadless.bat' -ArgumentList 'C:\Tools\ghidra-proj', 'tlou', '-process', 'tlou-i.exe', '-noanalysis', '-readOnly', '-scriptPath', 'C:\Tools\ghidra-proj', '-postScript', 'DecompStr.java', "@$q" -RedirectStandardInput C:\Tools\ghidra-proj\empty.txt -RedirectStandardOutput C:\Tools\ghidra-proj\decomp.log -RedirectStandardError C:\Tools\ghidra-proj\decomp.err -NoNewWindow -PassThru -Wait
-$out = Get-Content C:\Tools\ghidra-proj\decomp.log | ForEach-Object { $_ -replace '^INFO  DecompStr\.java> ', '' -replace ' \(GhidraScript\)\s*$', '' } | Where-Object { $_ -notmatch '^(INFO|WARN|    C:\\)' }
+$p = Start-Process -FilePath (Join-Path $gh 'support\analyzeHeadless.bat') -ArgumentList $proj, 'tlou', '-process', 'tlou-i.exe', '-noanalysis', '-readOnly', '-scriptPath', $scripts, '-postScript', 'DecompStr.java', "@$q" -RedirectStandardInput (Join-Path $proj 'empty.txt') -RedirectStandardOutput (Join-Path $proj 'decomp.log') -RedirectStandardError (Join-Path $proj 'decomp.err') -NoNewWindow -PassThru -Wait
+$out = Get-Content (Join-Path $proj 'decomp.log') | ForEach-Object { $_ -replace '^INFO  DecompStr\.java> ', '' -replace ' \(GhidraScript\)\s*$', '' } | Where-Object { $_ -notmatch '^(INFO|WARN|    C:\\)' }
 $out | Where-Object { $_ -notmatch '^\s+(undefined|longlong|int|char|uint|ulonglong|float)\S* \S+;$' } | Select-Object -First $MaxLines
+

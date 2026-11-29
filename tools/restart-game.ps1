@@ -1,6 +1,7 @@
 param([switch]$NoCopy, [int]$WaitSec = 25)
 # Rebuild output -> game folder, restart the game, wait for the mod's control server.
-$G = "C:\Games\The Last of Us - Part I"
+# Game folder: $env:TLOU_DIR, or the folder that contains this repo.
+$G = if ($env:TLOU_DIR) { $env:TLOU_DIR } else { Split-Path (Split-Path $PSScriptRoot -Parent) -Parent }
 $repo = Split-Path $PSScriptRoot -Parent
 # The crash reporter keeps the game files busy; closing it declines the report.
 Get-Process tlou-i, crs-handler, crs-uploader, crs-video -ErrorAction SilentlyContinue | Stop-Process -Force

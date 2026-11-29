@@ -3,7 +3,10 @@ $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path $repo 'dist\TLOU-Coop'
 Remove-Item -Recurse -Force (Join-Path $repo 'dist') -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $out | Out-Null
-Copy-Item 'C:\Tools\ual\x\dinput8.dll' (Join-Path $out 'winmm.dll')
+# Ultimate ASI Loader x64 (github.com/ThirteenAG/Ultimate-ASI-Loader, MIT): point UAL_DLL at its dinput8.dll.
+if (-not $env:UAL_DLL -or -not (Test-Path $env:UAL_DLL)) { throw 'Set $env:UAL_DLL to the Ultimate ASI Loader x64 dinput8.dll' }
+Copy-Item $env:UAL_DLL (Join-Path $out 'winmm.dll')
+if (Test-Path (Join-Path $repo 'third_party')) { Copy-Item (Join-Path $repo 'third_party\*') $out -Recurse }
 Copy-Item (Join-Path $repo 'out\bin\T1X.Coop\T1X.Coop.asi') $out
 Copy-Item (Join-Path $repo 'dist-template\LEIA-ME.txt') $out
 Copy-Item (Join-Path $repo 'dist-template\INSTALAR.ps1') $out

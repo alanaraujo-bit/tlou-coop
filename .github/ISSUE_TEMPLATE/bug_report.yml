@@ -1,0 +1,41 @@
+name: Bug report
+description: Something broke while playing or building
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what you got. Screenshots help a lot.
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: Your role
+      options: [host (Joel), companion (Ellie), solo / testing]
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Game build
+      description: Shown at the bottom-left with the dev overlay (e.g. v3817329 t1xfinal-pc-1.1.3)
+      placeholder: v3817329
+    validations:
+      required: true
+  - type: input
+    id: network
+    attributes:
+      label: Network
+      placeholder: LAN / Tailscale / ZeroTier / Radmin VPN
+  - type: input
+    id: chapter
+    attributes:
+      label: Chapter / task
+      placeholder: bills-bil-mainstreet-alley-start
+  - type: textarea
+    id: logs
+    attributes:
+      label: T1X.Coop.log (both PCs if possible)
+      render: text

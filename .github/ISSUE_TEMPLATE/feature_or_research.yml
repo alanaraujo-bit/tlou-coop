@@ -1,0 +1,15 @@
+name: Feature / research note
+description: An idea, or something you found while reverse engineering
+labels: [research]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What is it?
+      description: The feature, or the finding (offsets, natives, behaviour) with evidence.
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How could it work / how did you find it?
