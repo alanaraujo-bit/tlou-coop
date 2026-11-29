@@ -11,11 +11,12 @@ if (-not $NoCopy) {
     for ($i = 0; $i -lt 20 -and -not $copied; $i++) { try { Copy-Item "$repo\out\bin\T1X.Coop\T1X.Coop.asi" $G -Force -ErrorAction Stop; $copied = $true } catch { Start-Sleep 1 } }
     if (-not $copied) { throw "could not copy T1X.Coop.asi into the game folder" }
 }
-Start-Process "$G\launcher.exe" -WorkingDirectory $G
+try { Start-Process "$G\launcher.exe" -WorkingDirectory $G -ErrorAction Stop } catch { throw "game launch failed (UAC prompt declined?): $($_.Exception.Message)" }
 $ctl = Join-Path $PSScriptRoot 'coopctl.ps1'
 $t0 = Get-Date
 do { Start-Sleep 2; $r = & $ctl ping -TimeoutMs 500 } until ($r -eq 'pong' -or ((Get-Date) - $t0).TotalSeconds -gt 90)
 Start-Sleep $WaitSec
 "game up: $r"
+
 
 

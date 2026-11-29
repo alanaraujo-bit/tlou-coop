@@ -1134,7 +1134,7 @@ namespace Coop
             const char* p = cmd + 8; int n = 0;
             if (sscanf_s(p, "%63s%n", name, (unsigned)sizeof(name), &n) != 1) { strcpy_s(reply, replyLen, "err usage"); return; }
             p += n;
-            alignas(16) static float locators[4][8];
+            alignas(16) static float locators[4][20];   // BoundFrame (0x50 bytes)
             uint64_t argv[8]{}; int argc = 0, nloc = 0;
             char tok[96];
             while (argc < 8 && sscanf_s(p, "%95s%n", tok, (unsigned)sizeof(tok), &n) == 1)
@@ -1152,8 +1152,11 @@ namespace Coop
                 {
                     if (nloc >= 4) { strcpy_s(reply, replyLen, "err too many points"); return; }
                     float* L = locators[nloc++];
-                    memset(L, 0, 32); L[7] = 1.0f;   // pos(x,y,z,w=0) + identity quat
-                    if (sscanf_s(v, "%f,%f,%f", &L[0], &L[1], &L[2]) != 3) { strcpy_s(reply, replyLen, "err bad point"); return; }
+                    // BoundFrame: world-space binding sentinel (0x7fcccccc x2), scale 1.0 at +0x2c, position +0x30, quat +0x40.
+                    memset(L, 0, sizeof(locators[0]));
+                    ((uint32_t*)L)[0] = ((uint32_t*)L)[1] = 0x7fcccccc;
+                    L[11] = 1.0f; L[19] = 1.0f;
+                    if (sscanf_s(v, "%f,%f,%f", &L[12], &L[13], &L[14]) != 3) { strcpy_s(reply, replyLen, "err bad point"); return; }
                     argv[argc++] = (uint64_t)L; break;
                 }
                 default: strcpy_s(reply, replyLen, "err bad arg type"); return;

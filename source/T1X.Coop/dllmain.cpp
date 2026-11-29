@@ -1,3 +1,5 @@
+#include <share.h>
+#include <io.h>
 #include "stdafx.h"
 #include "helper.hpp"
 #include "memory.hpp"
@@ -252,10 +254,13 @@ void ApplyDebugPatches(void)
                 }
             }
         }
-        AllocConsole();
-        freopen_s(&fGame, "CONOUT$", "w", stdout);
-        freopen_s(&fGame, "CONOUT$", "w", stderr);
-        freopen_s(&fGame, "CONOUT$", "w", stdin);
+        // Coop: write the engine's debug/script output to a file instead of a console window,
+        // so testing never puts a window in front of the person using the PC.
+        // Shared-read so tools can tail it while the game runs (freopen would lock it).
+        freopen_s(&fGame, "NUL", "w", stdout);   // gives stdout a real descriptor in this GUI process
+        if (FILE* shared = _fsopen(PROJECT_NAME ".console.log", "w", _SH_DENYNO))
+            _dup2(_fileno(shared), _fileno(stdout));
+        setvbuf(stdout, nullptr, _IONBF, 0);
         printf_s(BUILD_TIME "\n");
     }
 }
