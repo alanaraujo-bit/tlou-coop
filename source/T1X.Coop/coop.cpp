@@ -80,6 +80,98 @@ namespace Coop
         return s_origGetCaps ? s_origGetCaps(user, flags, caps) : ERROR_DEVICE_NOT_CONNECTED;
     }
 
+    // Raw input: SendInput-generated events arrive with hDevice == NULL, which the game discards.
+    // Remap them to a real keyboard/mouse handle so tooling can drive the game.
+    using GetRawInputData_t = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+    static GetRawInputData_t s_origGetRawInputData = nullptr;
+    static HANDLE s_kbDevice = nullptr, s_mouseDevice = nullptr;
+    static std::atomic<uint64_t> s_rawKb{0}, s_rawKbInjected{0};
+
+    static void FindRawDevices()
+    {
+        UINT n = 0;
+        GetRawInputDeviceList(nullptr, &n, sizeof(RAWINPUTDEVICELIST));
+        std::vector<RAWINPUTDEVICELIST> list(n);
+        if (n == 0 || GetRawInputDeviceList(list.data(), &n, sizeof(RAWINPUTDEVICELIST)) == (UINT)-1) return;
+        for (auto& d : list)
+        {
+            if (d.dwType == RIM_TYPEKEYBOARD && !s_kbDevice) s_kbDevice = d.hDevice;
+            if (d.dwType == RIM_TYPEMOUSE && !s_mouseDevice) s_mouseDevice = d.hDevice;
+        }
+    }
+
+    static UINT WINAPI HookGetRawInputData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, UINT hdr)
+    {
+        UINT r = s_origGetRawInputData(h, cmd, data, size, hdr);
+        if (data && r != (UINT)-1 && r >= sizeof(RAWINPUTHEADER))
+        {
+            auto head = (RAWINPUTHEADER*)data;
+            if (head->dwType == RIM_TYPEKEYBOARD)
+            {
+                s_rawKb++;
+                if (!head->hDevice) { s_rawKbInjected++; head->hDevice = s_kbDevice; }
+            }
+            else if (head->dwType == RIM_TYPEMOUSE && !head->hDevice)
+                head->hDevice = s_mouseDevice;
+        }
+        return r;
+    }
+
+    // Focus: the game drops all input unless GetForegroundWindow() is its window. With force-focus on,
+    // the injected pad keeps working while the person uses another monitor.
+    using GetForegroundWindow_t = HWND(WINAPI*)();
+    static GetForegroundWindow_t s_origGetForegroundWindow = nullptr;
+    static std::atomic<bool> s_forceFocus{true};
+    static HWND s_gameWnd = nullptr;
+
+    static BOOL CALLBACK FindGameWnd(HWND h, LPARAM)
+    {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid == GetCurrentProcessId() && IsWindowVisible(h) && GetWindow(h, GW_OWNER) == nullptr) { s_gameWnd = h; return FALSE; }
+        return TRUE;
+    }
+
+    static HWND WINAPI HookGetForegroundWindow()
+    {
+        if (s_forceFocus)
+        {
+            if (!s_gameWnd || !IsWindow(s_gameWnd)) EnumWindows(FindGameWnd, 0);
+            if (s_gameWnd) return s_gameWnd;
+        }
+        return s_origGetForegroundWindow();
+    }
+
+    static int HookUser32Iat()
+    {
+        auto base = (uint8_t*)GetModuleHandleW(nullptr);
+        auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+        auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        int patched = 0;
+        for (auto imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); imp->Name; imp++)
+        {
+            if (_stricmp((char*)(base + imp->Name), "USER32.dll") != 0) continue;
+            auto names = (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk);
+            auto iat = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+            for (; names->u1.AddressOfData; names++, iat++)
+            {
+                if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+                auto byName = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
+                void** orig = nullptr; void* hook = nullptr;
+                if (strcmp((char*)byName->Name, "GetRawInputData") == 0) { orig = (void**)&s_origGetRawInputData; hook = (void*)HookGetRawInputData; }
+                if (strcmp((char*)byName->Name, "GetForegroundWindow") == 0) { orig = (void**)&s_origGetForegroundWindow; hook = (void*)HookGetForegroundWindow; }
+                if (!hook) continue;
+                DWORD old;
+                VirtualProtect(&iat->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
+                *orig = (void*)iat->u1.Function;
+                iat->u1.Function = (ULONG_PTR)hook;
+                VirtualProtect(&iat->u1.Function, sizeof(void*), old, &old);
+                patched++;
+            }
+        }
+        return patched;
+    }
+
     // Patches the main module's import table entries for XInputGetState (by name or ordinal) and GetStateEx.
     static int HookXInputIat()
     {
@@ -138,10 +230,11 @@ namespace Coop
         if (strncmp(cmd, "ping", 4) == 0) { strcpy_s(reply, replyLen, "pong"); return; }
         if (strncmp(cmd, "stats", 5) == 0)
         {
-            sprintf_s(reply, replyLen, "getstate=%llu getcaps=%llu vpad=%d", (unsigned long long)s_getStateCalls.load(),
-                (unsigned long long)s_getCapsCalls.load(), (int)s_virtualPad.load());
+            sprintf_s(reply, replyLen, "getstate=%llu getcaps=%llu vpad=%d rawkb=%llu rawkb_injected=%llu", (unsigned long long)s_getStateCalls.load(),
+                (unsigned long long)s_getCapsCalls.load(), (int)s_virtualPad.load(), (unsigned long long)s_rawKb.load(), (unsigned long long)s_rawKbInjected.load());
             return;
         }
+        if (strncmp(cmd, "focus", 5) == 0) { s_forceFocus = atoi(cmd + 5) != 0; strcpy_s(reply, replyLen, "ok"); return; }
         if (strncmp(cmd, "vpad", 4) == 0) { s_virtualPad = atoi(cmd + 4) != 0; strcpy_s(reply, replyLen, "ok"); return; }
         if (strncmp(cmd, "pos", 3) == 0)
         {
@@ -198,6 +291,8 @@ namespace Coop
         if (s_started.exchange(true)) return;
         int hooks = HookXInputIat();
         LOG(L"Coop: XInput IAT entries hooked: %d\n", hooks);
+        FindRawDevices();
+        LOG(L"Coop: USER32 hooks (raw input, foreground): %d (kb=%p mouse=%p)\n", HookUser32Iat(), s_kbDevice, s_mouseDevice);
         CreateThread(nullptr, 0, ControlThread, nullptr, 0, nullptr);
         LOG(L"Coop: control server on 127.0.0.1:%u\n", kControlPort);
     }
