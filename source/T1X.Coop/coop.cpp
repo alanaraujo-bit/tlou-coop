@@ -4,6 +4,7 @@
 #include <atomic>
 #include <mutex>
 #include <cstring>
+#include <cmath>
 #include "coop.hpp"
 #include "code_caves.hpp"
 #pragma comment(lib, "ws2_32.lib")
@@ -53,8 +54,11 @@ namespace Coop
         return true;
     }
 
+    static void Tick();
+
     static DWORD WINAPI HookGetState(DWORD user, XInputState* st)
     {
+        if (user == 0) Tick();   // the game polls pad 0 once per frame on its main loop
         if (InjectedPad(user, st)) return ERROR_SUCCESS;
         return s_origGetState ? s_origGetState(user, st) : ERROR_DEVICE_NOT_CONNECTED;
     }
@@ -344,6 +348,167 @@ namespace Coop
         return PlayerPtrAddr && SafeRead(PlayerPtrAddr + 0x1b0, out, sizeof(float) * 3);
     }
 
+    // ---- Companion (Ellie) tracking ----
+    // Characters relocate in memory; the engine keeps a stable process record whose slot holds the
+    // current address (two consecutive slots with the same pointer). We remember that slot.
+    constexpr uint64_t kEllieVtRva = 0x2cf7248;     // Buddy subclass used by Ellie (build 3817329)
+    constexpr uint64_t kPosOffset = 0x1b0;          // float3 world position (shared with Player)
+    static std::atomic<uint64_t> s_ellieSlot{0};
+    static std::atomic<bool> s_ellieForce{false};
+    static float s_ellieOffset[3]{};
+
+    static uint64_t EllieAddr()
+    {
+        uint64_t slot = s_ellieSlot, a = 0, b = 0;
+        if (!slot || !SafeRead(slot, &a, 8) || !SafeRead(slot + 8, &b, 8) || a != b) return 0;
+        uint64_t vt = 0;
+        if (!SafeRead(a, &vt, 8) || vt != (uint64_t)GetModuleHandleW(nullptr) + kEllieVtRva) return 0;
+        return a;
+    }
+
+    // Scans for Ellie instances and their record slot. Returns the slot or 0. Takes ~1-3 s.
+    static uint64_t FindEllieSlot()
+    {
+        static uint64_t inst[16]; size_t scanned;
+        int n = FindInPlayerHeap((uint64_t)GetModuleHandleW(nullptr) + kEllieVtRva, inst, 16, &scanned);
+        for (int i = 0; i < n && i < 16; i++)
+        {
+            struct R { uint64_t v; uint64_t slot; } r{ inst[i], 0 };
+            ForEachPlayerHeapChunk([](uint64_t base, const uint8_t* d, size_t len, void* ctx) {
+                auto r = (R*)ctx;
+                for (size_t k = 0; k + 16 <= len && !r->slot; k += 8)
+                    if (*(const uint64_t*)(d + k) == r->v && *(const uint64_t*)(d + k + 8) == r->v) r->slot = base + k;
+            }, &r);
+            if (r.slot) return r.slot;
+        }
+        return 0;
+    }
+
+    // ---- Peer link: exchange local player locator, apply the remote one to the companion ----
+    constexpr uint64_t kRotOffset = 0x1c0;          // quaternion (x,y,z,w) following the position
+    constexpr uint32_t kMagic = 0x4F434C54;         // "TLCO"
+    constexpr uint16_t kVersion = 1;
+    constexpr ULONGLONG kRemoteStaleMs = 500;
+
+#pragma pack(push, 1)
+    struct StatePacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; float pos[3]; float rot[4]; };
+#pragma pack(pop)
+
+    static SOCKET s_peerSock = INVALID_SOCKET;
+    static sockaddr_in s_peerAddr{};
+    static std::atomic<bool> s_peerOn{false};
+    static std::mutex s_remoteLock;
+    static StatePacket s_remote{};
+    static ULONGLONG s_remoteAt = 0;
+    static uint32_t s_sendSeq = 0;
+    static std::atomic<uint64_t> s_sent{0}, s_recv{0}, s_rejected{0};
+    static float s_applyOffset[3]{};                // debug offset added to the applied position (loopback test)
+
+    static bool SaneLocator(const float pos[3], const float rot[4])
+    {
+        float q = 0;
+        for (int i = 0; i < 3; i++) if (!std::isfinite(pos[i]) || fabsf(pos[i]) > 100000.f) return false;
+        for (int i = 0; i < 4; i++) { if (!std::isfinite(rot[i])) return false; q += rot[i] * rot[i]; }
+        return q > 0.9f && q < 1.1f;
+    }
+
+    static DWORD WINAPI PeerRecvThread(LPVOID)
+    {
+        StatePacket pk;
+        for (;;)
+        {
+            SOCKET s = s_peerSock;
+            if (s == INVALID_SOCKET) return 0;
+            sockaddr_in from{}; int fromLen = sizeof(from);
+            int n = recvfrom(s, (char*)&pk, sizeof(pk), 0, (sockaddr*)&from, &fromLen);
+            if (n == SOCKET_ERROR) { if (!s_peerOn) return 0; Sleep(1); continue; }
+            // Trust boundary: only the configured peer, exact size, known magic/version, sane floats.
+            if (n != sizeof(pk) || from.sin_addr.s_addr != s_peerAddr.sin_addr.s_addr || pk.magic != kMagic ||
+                pk.version != kVersion || !SaneLocator(pk.pos, pk.rot)) { s_rejected++; continue; }
+            std::lock_guard<std::mutex> g(s_remoteLock);
+            if ((int32_t)(pk.seq - s_remote.seq) > 0 || GetTickCount64() - s_remoteAt > kRemoteStaleMs)
+            {
+                s_remote = pk; s_remoteAt = GetTickCount64(); s_recv++;
+            }
+        }
+    }
+
+    static bool PeerStart(const char* ip, uint16_t port)
+    {
+        if (s_peerOn) return true;
+        sockaddr_in peer{}; peer.sin_family = AF_INET; peer.sin_port = htons(port);
+        if (inet_pton(AF_INET, ip, &peer.sin_addr) != 1) return false;
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) return false;
+        sockaddr_in local{}; local.sin_family = AF_INET; local.sin_port = htons(port);
+        // Loopback peers only need loopback; a remote peer needs the LAN/internet interface.
+        local.sin_addr.s_addr = (peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY);
+        if (bind(s, (sockaddr*)&local, sizeof(local)) != 0) { closesocket(s); return false; }
+        s_peerAddr = peer; s_peerSock = s; s_peerOn = true;
+        { std::lock_guard<std::mutex> g(s_remoteLock); s_remote = {}; s_remoteAt = 0; }
+        CreateThread(nullptr, 0, PeerRecvThread, nullptr, 0, nullptr);
+        return true;
+    }
+
+    static void PeerStop()
+    {
+        s_peerOn = false;
+        SOCKET s = s_peerSock; s_peerSock = INVALID_SOCKET;
+        if (s != INVALID_SOCKET) closesocket(s);   // unblocks the receive thread
+    }
+
+    static void PeerSendLocal()
+    {
+        StatePacket pk{ kMagic, kVersion, 1, ++s_sendSeq, {}, {} };
+        if (!PlayerPtrAddr || !SafeRead(PlayerPtrAddr + kPosOffset, pk.pos, sizeof(pk.pos)) ||
+            !SafeRead(PlayerPtrAddr + kRotOffset, pk.rot, sizeof(pk.rot)) || !SaneLocator(pk.pos, pk.rot)) return;
+        if (sendto(s_peerSock, (const char*)&pk, sizeof(pk), 0, (sockaddr*)&s_peerAddr, sizeof(s_peerAddr)) == sizeof(pk)) s_sent++;
+    }
+
+    static void ApplyRemoteToCompanion()
+    {
+        StatePacket r;
+        {
+            std::lock_guard<std::mutex> g(s_remoteLock);
+            if (!s_remoteAt || GetTickCount64() - s_remoteAt > kRemoteStaleMs) return;
+            r = s_remote;
+        }
+        uint64_t e = EllieAddr();
+        if (!e) return;
+        float p[3] = { r.pos[0] + s_applyOffset[0], r.pos[1] + s_applyOffset[1], r.pos[2] + s_applyOffset[2] };
+        SIZE_T w;
+        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(e + kPosOffset), p, sizeof(p), &w);
+        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(e + kRotOffset), r.rot, sizeof(r.rot), &w);
+    }
+
+    // Re-finds the companion after level loads / when lost. Runs off the game thread.
+    static DWORD WINAPI CompanionWatchThread(LPVOID)
+    {
+        for (;;)
+        {
+            Sleep(3000);
+            if (s_peerOn && PlayerPtrAddr && !EllieAddr()) s_ellieSlot = FindEllieSlot();
+        }
+    }
+
+    // Called from the game's per-frame XInput poll (game main thread).
+    static void Tick()
+    {
+        if (s_peerOn)
+        {
+            PeerSendLocal();
+            ApplyRemoteToCompanion();
+            return;
+        }
+        if (!s_ellieForce) return;
+        uint64_t e = EllieAddr();
+        float me[3];
+        if (!e || !ReadPlayerPos(me)) return;
+        float p[3] = { me[0] + s_ellieOffset[0], me[1] + s_ellieOffset[1], me[2] + s_ellieOffset[2] };
+        SIZE_T w;
+        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(e + kPosOffset), p, sizeof(p), &w);
+    }
+
     // Text protocol, one command per datagram:
     //   ping                                   -> pong
     //   pos                                    -> pos <x> <y> <z> | pos none
@@ -425,6 +590,45 @@ namespace Coop
                 SafeRead(found[i] + 0x1b0, v, sizeof(v));
                 off += sprintf_s(reply + off, replyLen - off, "\n%llx %.2f %.2f %.2f", (unsigned long long)found[i], v[0], v[1], v[2]);
             }
+            return;
+        }
+        if (strncmp(cmd, "net", 3) == 0)
+        {
+            // net start <ip> <port> | net stop | net offset <dx> <dy> <dz> | net
+            const char* a = cmd + 3; while (*a == ' ') a++;
+            if (strncmp(a, "start", 5) == 0)
+            {
+                char ip[64]{}; unsigned port = 0;
+                if (sscanf_s(a + 5, "%63s %u", ip, (unsigned)sizeof(ip), &port) != 2 || port < 1024 || port > 65535 || !PeerStart(ip, (uint16_t)port))
+                { strcpy_s(reply, replyLen, "err usage: net start <ipv4> <port 1024-65535> (or bind failed)"); return; }
+            }
+            else if (strncmp(a, "stop", 4) == 0) PeerStop();
+            else if (strncmp(a, "offset", 6) == 0) sscanf_s(a + 6, "%f %f %f", &s_applyOffset[0], &s_applyOffset[1], &s_applyOffset[2]);
+            StatePacket r; ULONGLONG age;
+            { std::lock_guard<std::mutex> g(s_remoteLock); r = s_remote; age = s_remoteAt ? GetTickCount64() - s_remoteAt : 0; }
+            char ipbuf[32]{}; inet_ntop(AF_INET, &s_peerAddr.sin_addr, ipbuf, sizeof(ipbuf));
+            sprintf_s(reply, replyLen, "net on=%d peer=%s:%u sent=%llu recv=%llu rejected=%llu remote=%.2f %.2f %.2f age=%llums companion=%llx",
+                (int)s_peerOn.load(), ipbuf, ntohs(s_peerAddr.sin_port), (unsigned long long)s_sent.load(), (unsigned long long)s_recv.load(),
+                (unsigned long long)s_rejected.load(), r.pos[0], r.pos[1], r.pos[2], age, (unsigned long long)EllieAddr());
+            return;
+        }
+        if (strncmp(cmd, "ellie", 5) == 0)
+        {
+            // ellie find | ellie | ellie force <dx> <dy> <dz> | ellie release
+            const char* a = cmd + 5; while (*a == ' ') a++;
+            if (strncmp(a, "find", 4) == 0) s_ellieSlot = FindEllieSlot();
+            else if (strncmp(a, "force", 5) == 0)
+            {
+                if (sscanf_s(a + 5, "%f %f %f", &s_ellieOffset[0], &s_ellieOffset[1], &s_ellieOffset[2]) != 3) { strcpy_s(reply, replyLen, "err usage: ellie force dx dy dz"); return; }
+                s_ellieForce = true;
+            }
+            else if (strncmp(a, "release", 7) == 0) s_ellieForce = false;
+            uint64_t e = EllieAddr(); float v[3]{}, id = 0;
+            uint32_t pid = 0;
+            if (e) { SafeRead(e + kPosOffset, v, sizeof(v)); SafeRead(e + 0x98, &pid, 4); }
+            (void)id;
+            sprintf_s(reply, replyLen, "ellie slot=%llx addr=%llx id=%x pos=%.2f %.2f %.2f force=%d", (unsigned long long)s_ellieSlot.load(),
+                (unsigned long long)e, pid, v[0], v[1], v[2], (int)s_ellieForce.load());
             return;
         }
         if (strncmp(cmd, "writef", 6) == 0)
@@ -611,6 +815,8 @@ namespace Coop
         FindRawDevices();
         LOG(L"Coop: USER32 hooks (raw input, foreground): %d (kb=%p mouse=%p)\n", HookUser32Iat(), s_kbDevice, s_mouseDevice);
         CreateThread(nullptr, 0, ControlThread, nullptr, 0, nullptr);
+        HANDLE watch = CreateThread(nullptr, 0, CompanionWatchThread, nullptr, 0, nullptr);
+        if (watch) SetThreadPriority(watch, THREAD_PRIORITY_BELOW_NORMAL);
         LOG(L"Coop: control server on 127.0.0.1:%u\n", kControlPort);
     }
 }
