@@ -930,6 +930,63 @@ namespace Coop
             if (!RunOnGameThread(cmd, reply, replyLen)) strcpy_s(reply, replyLen, "err game thread did not run the job (not in game?)");
             return;
         }
+        if (strncmp(cmd, "tri", 3) == 0)
+        {
+            // tri <e|p> <stage 0|1|2> [hexlen]: three snapshots of the companion (e) or player (p), each taken at the
+            // object's current address. After stage 2, lists qwords where s0 == s2 != s1 (state toggles).
+            static uint8_t s[3][0x8000]; static uint32_t len = 0x6000;
+            char who = 'e'; int stage = 0; unsigned l = 0;
+            if (sscanf_s(cmd + 3, " %c %d %x", &who, 1, &stage, &l) < 2 || stage < 0 || stage > 2) { strcpy_s(reply, replyLen, "err usage: tri <e|p> <0|1|2> [hexlen]"); return; }
+            if (stage == 0 && l && l <= 0x8000) len = l;
+            uint64_t obj = who == 'p' ? PlayerPtrAddr : EllieAddr();
+            if (!obj || !SafeRead(obj, s[stage], len)) { strcpy_s(reply, replyLen, "err no object"); return; }
+            if (stage < 2) { sprintf_s(reply, replyLen, "stored stage %d of %llx", stage, (unsigned long long)obj); return; }
+            int off = sprintf_s(reply, replyLen, "toggles (s0 -> s1):"), n = 0;
+            for (uint32_t k = 0; k + 8 <= len && (size_t)off + 64 < replyLen; k += 8)
+            {
+                uint64_t a = *(uint64_t*)(s[0] + k), b = *(uint64_t*)(s[1] + k), c = *(uint64_t*)(s[2] + k);
+                if (a == c && a != b) { off += sprintf_s(reply + off, replyLen - off, "\n+%x %llx -> %llx", k, (unsigned long long)a, (unsigned long long)b); n++; }
+            }
+            sprintf_s(reply + off, replyLen - off, "\ncount %d", n);
+            return;
+        }
+        if (strncmp(cmd, "sid ", 4) == 0)
+        {
+            // sid <name...>: StringId64 hashes
+            int off = sprintf_s(reply, replyLen, "sids:");
+            const char* p = cmd + 4; char name[64]; int n = 0;
+            while (sscanf_s(p, "%63s%n", name, (unsigned)sizeof(name), &n) == 1 && (size_t)off + 100 < replyLen)
+            { p += n; off += sprintf_s(reply + off, replyLen - off, "\n%s=%llx", name, (unsigned long long)SID(name)); }
+            return;
+        }
+        if (strncmp(cmd, "snap", 4) == 0 || strncmp(cmd, "diff", 4) == 0)
+        {
+            // snap <slot 0-3> <hexaddr> <hexlen>: store a copy.  diff <slot> [maxlines]: list changed dwords since snap
+            static uint8_t snaps[4][0x8000]; static uint64_t snapAddr[4]; static uint32_t snapLen[4];
+            int slot = 0; unsigned long long a = 0; unsigned len = 0; int maxLines = 60;
+            if (cmd[0] == 's')
+            {
+                if (sscanf_s(cmd + 4, "%d %llx %x", &slot, &a, &len) != 3 || slot < 0 || slot > 3 || len > 0x8000) { strcpy_s(reply, replyLen, "err usage: snap <0-3> <addr> <hexlen>"); return; }
+                if (!SafeRead(a, snaps[slot], len)) { strcpy_s(reply, replyLen, "err read"); return; }
+                snapAddr[slot] = a; snapLen[slot] = len;
+                strcpy_s(reply, replyLen, "ok");
+                return;
+            }
+            sscanf_s(cmd + 4, "%d %d", &slot, &maxLines);
+            if (slot < 0 || slot > 3 || !snapLen[slot]) { strcpy_s(reply, replyLen, "err no snap"); return; }
+            static uint8_t now[0x8000];
+            if (!SafeRead(snapAddr[slot], now, snapLen[slot])) { strcpy_s(reply, replyLen, "err read"); return; }
+            int off = sprintf_s(reply, replyLen, "diff %llx", (unsigned long long)snapAddr[slot]), lines = 0;
+            for (uint32_t k = 0; k + 4 <= snapLen[slot] && lines < maxLines && (size_t)off + 64 < replyLen; k += 4)
+            {
+                uint32_t o = *(uint32_t*)(snaps[slot] + k), n = *(uint32_t*)(now + k);
+                if (o == n) continue;
+                float fo, fn; memcpy(&fo, &o, 4); memcpy(&fn, &n, 4);
+                off += sprintf_s(reply + off, replyLen - off, "\n+%x %08x->%08x (%.3g->%.3g)", k, o, n, fo, fn);
+                lines++;
+            }
+            return;
+        }
         if (strncmp(cmd, "qfind", 5) == 0)
         {
             // qfind <hexvalue>: every 8-aligned occurrence in private RW memory (all heaps, not just actors)
@@ -961,7 +1018,7 @@ namespace Coop
             // sidscan <hexaddr> <hexlen> <name>: find SID(name) in [addr, addr+len) and one pointer level below
             unsigned long long a = 0; unsigned len = 0; char name[64]{};
             if (sscanf_s(cmd + 7, "%llx %x %63s", &a, &len, name, (unsigned)sizeof(name)) != 3 || len > 0x8000) { strcpy_s(reply, replyLen, "err usage: sidscan <addr> <hexlen> <name>"); return; }
-            StringId64 sid = SID(name);
+            StringId64 sid = (name[0] == '0' && name[1] == 'x') ? strtoull(name + 2, nullptr, 16) : SID(name);
             static uint64_t buf[0x1000], sub[0x100];
             int off = sprintf_s(reply, replyLen, "sid %s=%llx", name, (unsigned long long)sid);
             if (!SafeRead(a, buf, len)) { strcat_s(reply, replyLen, " (read failed)"); return; }
@@ -1063,6 +1120,51 @@ namespace Coop
             SIZE_T w = 0;
             BOOL ok = WriteProcessMemory(GetCurrentProcess(), (LPVOID)a, &v, 8, &w);
             strcpy_s(reply, replyLen, ok ? "ok" : "err write failed");
+            return;
+        }
+        if (strncmp(cmd, "call ", 5) == 0)
+        {
+            if (!RunOnGameThread(cmd, reply, replyLen)) strcpy_s(reply, replyLen, "err game thread did not run the job");
+            return;
+        }
+        if (strncmp(cmd, "gt:call ", 8) == 0)
+        {
+            // call <native> [arg...]  arg: s:<name> (SID) | x:<hex> | i:<int> | f:<float> | p:<x>,<y>,<z> (pointer to a locator)
+            char name[64]{};
+            const char* p = cmd + 8; int n = 0;
+            if (sscanf_s(p, "%63s%n", name, (unsigned)sizeof(name), &n) != 1) { strcpy_s(reply, replyLen, "err usage"); return; }
+            p += n;
+            alignas(16) static float locators[4][8];
+            uint64_t argv[8]{}; int argc = 0, nloc = 0;
+            char tok[96];
+            while (argc < 8 && sscanf_s(p, "%95s%n", tok, (unsigned)sizeof(tok), &n) == 1)
+            {
+                p += n;
+                if (tok[1] != ':') { strcpy_s(reply, replyLen, "err bad arg"); return; }
+                const char* v = tok + 2;
+                switch (tok[0])
+                {
+                case 's': argv[argc++] = SID(v); break;
+                case 'x': argv[argc++] = strtoull(v, nullptr, 16); break;
+                case 'i': argv[argc++] = (uint64_t)(int64_t)strtoll(v, nullptr, 10); break;
+                case 'f': { float f = strtof(v, nullptr); uint32_t u; memcpy(&u, &f, 4); argv[argc++] = u; break; }
+                case 'p':
+                {
+                    if (nloc >= 4) { strcpy_s(reply, replyLen, "err too many points"); return; }
+                    float* L = locators[nloc++];
+                    memset(L, 0, 32); L[7] = 1.0f;   // pos(x,y,z,w=0) + identity quat
+                    if (sscanf_s(v, "%f,%f,%f", &L[0], &L[1], &L[2]) != 3) { strcpy_s(reply, replyLen, "err bad point"); return; }
+                    argv[argc++] = (uint64_t)L; break;
+                }
+                default: strcpy_s(reply, replyLen, "err bad arg type"); return;
+                }
+            }
+            uintptr_t entry = ScriptManager_LookupClass ? ScriptManager_LookupClass(SID(name), 0) : 0, fn = 0;
+            if (!entry || !SafeRead(entry + 8, &fn, 8) || !fn || fn < (uintptr_t)GetModuleHandleW(nullptr)) { sprintf_s(reply, replyLen, "err native %s not found (or script function)", name); return; }
+            using Native_t = void (*)(uint64_t*, uint32_t, uint64_t*);
+            uint64_t ret = 0;
+            ((Native_t)fn)(&ret, (uint32_t)argc, argv);
+            sprintf_s(reply, replyLen, "%s(%d args) -> %llx", name, argc, (unsigned long long)ret);
             return;
         }
         if (strncmp(cmd, "gt:native?", 10) == 0)
