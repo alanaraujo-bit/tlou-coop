@@ -500,11 +500,13 @@ namespace Coop
     // ---- Peer link: exchange local player locator, apply the remote one to the companion ----
     constexpr uint64_t kRotOffset = 0x1c0;          // quaternion (x,y,z,w) following the position
     constexpr uint32_t kMagic = 0x4F434C54;         // "TLCO"
-    constexpr uint16_t kVersion = 1;
+    constexpr uint16_t kVersion = 2;               // v2: + flags (bit0 crouched)
     constexpr ULONGLONG kRemoteStaleMs = 500;
 
 #pragma pack(push, 1)
-    struct StatePacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; float pos[3]; float rot[4]; };
+    struct StatePacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; float pos[3]; float rot[4]; uint32_t flags; };
+    constexpr uint32_t kFlagCrouched = 1;
+    constexpr uint64_t kCrouchedOffset = 0x4a38;    // Player: 1 while crouched (build 3817329)
 #pragma pack(pop)
 
     static SOCKET s_peerSock = INVALID_SOCKET;
@@ -572,7 +574,9 @@ namespace Coop
 
     static void PeerSendLocal()
     {
-        StatePacket pk{ kMagic, kVersion, 1, ++s_sendSeq, {}, {} };
+        StatePacket pk{ kMagic, kVersion, 1, ++s_sendSeq, {}, {}, 0 };
+        uint8_t crouched = 0;
+        if (PlayerPtrAddr && SafeRead(PlayerPtrAddr + kCrouchedOffset, &crouched, 1) && crouched == 1) pk.flags |= kFlagCrouched;
         if (!PlayerPtrAddr || !SafeRead(PlayerPtrAddr + kPosOffset, pk.pos, sizeof(pk.pos)) ||
             !SafeRead(PlayerPtrAddr + kRotOffset, pk.rot, sizeof(pk.rot)) || !SaneLocator(pk.pos, pk.rot)) return;
         if (sendto(s_peerSock, (const char*)&pk, sizeof(pk), 0, (sockaddr*)&s_peerAddr, sizeof(s_peerAddr)) == sizeof(pk)) s_sent++;
@@ -605,6 +609,29 @@ namespace Coop
         s_moveCmds++;
     }
 
+    // Companion stance: Ellie demeanor 0 = standing, 1 = crouched (verified: it sets the same crouch
+    // motion-set SID the player uses). Sent on change and re-asserted every 2 s.
+    static int s_appliedCrouch = -1; static ULONGLONG s_crouchAt = 0;
+    // shortcut: demeanor 1 is not a verified crouch (it can send her to a script post); off until the real crouch path is found.
+    static std::atomic<bool> s_syncCrouch{false};
+    static std::atomic<uint64_t> s_demeanorCmds{0};
+    static void SyncCompanionStance(bool crouched)
+    {
+        if (!s_syncCrouch) return;
+        ULONGLONG now = GetTickCount64();
+        if (s_appliedCrouch == (int)crouched && now - s_crouchAt < 2000) return;
+        static uintptr_t fn = 0;
+        if (!fn)
+        {
+            uintptr_t entry = ScriptManager_LookupClass ? ScriptManager_LookupClass(SID("npc-set-demeanor"), 0) : 0;
+            if (!entry || !SafeRead(entry + 8, &fn, 8)) { fn = 0; return; }
+        }
+        uint64_t argv[3] = { SID("ellie"), crouched ? 1ull : 0ull, 1 };   // npc, demeanor index, force
+        uint64_t ret = 0;
+        ((void (*)(uint64_t*, uint32_t, uint64_t*))fn)(&ret, 3, argv);
+        s_appliedCrouch = crouched; s_crouchAt = now; s_demeanorCmds++;
+    }
+
     static void ApplyRemoteMoveTo(const StatePacket& r, uint64_t e)
     {
         ULONGLONG now = GetTickCount64();
@@ -628,7 +655,9 @@ namespace Coop
             s_teleports++;
             return;
         }
-        int speed = s_remoteSpeed < 1.6f ? 0 : (s_remoteSpeed < 3.2f ? 1 : 2);
+        bool crouched = (r.flags & kFlagCrouched) != 0;
+        SyncCompanionStance(crouched);
+        int speed = crouched ? 0 : (s_remoteSpeed < 1.6f ? 0 : (s_remoteSpeed < 3.2f ? 1 : 2));
         CallMoveTo(r.pos, r.rot, speed);
     }
 
@@ -666,7 +695,7 @@ namespace Coop
     }
 
     // ---- Record / replay of the local player's locator: lets one PC stand in for the remote player ----
-    struct Sample { uint32_t t; float pos[3]; float rot[4]; };
+    struct Sample { uint32_t t; float pos[3]; float rot[4]; uint32_t flags; };
     static std::mutex s_recLock;
     static std::vector<Sample> s_rec;          // recorded or loaded track
     static ULONGLONG s_recT0 = 0;
@@ -678,6 +707,8 @@ namespace Coop
         Sample s{};
         if (!PlayerPtrAddr || !SafeRead(PlayerPtrAddr + kPosOffset, s.pos, sizeof(s.pos)) ||
             !SafeRead(PlayerPtrAddr + kRotOffset, s.rot, sizeof(s.rot)) || !SaneLocator(s.pos, s.rot)) return;
+        uint8_t crouched = 0;
+        if (SafeRead(PlayerPtrAddr + kCrouchedOffset, &crouched, 1) && crouched == 1) s.flags |= kFlagCrouched;
         s.t = (uint32_t)(GetTickCount64() - s_recT0);
         std::lock_guard<std::mutex> g(s_recLock);
         if (s_rec.size() < 200000) s_rec.push_back(s);   // ~55 min at 60 Hz
@@ -700,7 +731,7 @@ namespace Coop
             s = s_rec[s_playIdx];
         }
         std::lock_guard<std::mutex> g(s_remoteLock);
-        s_remote = { kMagic, kVersion, 1, s_remote.seq + 1, { s.pos[0], s.pos[1], s.pos[2] }, { s.rot[0], s.rot[1], s.rot[2], s.rot[3] } };
+        s_remote = { kMagic, kVersion, 1, s_remote.seq + 1, { s.pos[0], s.pos[1], s.pos[2] }, { s.rot[0], s.rot[1], s.rot[2], s.rot[3] }, s.flags };
         s_remoteAt = GetTickCount64();
     }
 
@@ -1321,7 +1352,8 @@ namespace Coop
             // puppet <0 teleport|1 move-to> | puppet
             int m = -1;
             if (sscanf_s(cmd + 6, "%d", &m) == 1 && (m == 0 || m == 1)) s_puppetMode = m;
-            sprintf_s(reply, replyLen, "puppet mode=%d moveCmds=%llu teleports=%llu remoteSpeed=%.2f", s_puppetMode.load(), (unsigned long long)s_moveCmds.load(), (unsigned long long)s_teleports.load(), s_remoteSpeed);
+            if (strstr(cmd, "crouch on")) s_syncCrouch = true; else if (strstr(cmd, "crouch off")) s_syncCrouch = false;
+            sprintf_s(reply, replyLen, "puppet mode=%d moveCmds=%llu teleports=%llu remoteSpeed=%.2f demeanorCmds=%llu crouchApplied=%d", s_puppetMode.load(), (unsigned long long)s_moveCmds.load(), (unsigned long long)s_teleports.load(), s_remoteSpeed, (unsigned long long)s_demeanorCmds.load(), s_appliedCrouch);
             return;
         }
         if (strncmp(cmd, "net", 3) == 0)
