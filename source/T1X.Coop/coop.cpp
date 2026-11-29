@@ -8,6 +8,11 @@
 #include "coop.hpp"
 #include "code_caves.hpp"
 #include "memory.hpp"
+#include "dmenu.hpp"
+
+extern bool OverrideLookID;           // dmenu.cpp: ReadLookID hook override
+extern StringId64 CurrentOverrideLookID;
+extern LoadActorByName_Caller_ptr LoadActorByName_Caller;   // dmenu.cpp
 #include <vector>
 #pragma comment(lib, "ws2_32.lib")
 
@@ -627,9 +632,71 @@ namespace Coop
         GateSet(kNpcUpdateRva, 0, 0, puppeting);
     }
 
+    // ---- Script natives, run on the game thread ----
+    // Look-swap respawn: the player is respawned with the given look id (e.g. t1x-ellie-costume-01),
+    // which is how the game itself makes Ellie playable.
+    static std::mutex s_pendingLock;
+    static char s_pendingLook[64]{};
+    static std::atomic<bool> s_pendingRespawn{false};
+    static char s_lastNativeResult[96]{};
+
+    // Packages the game loads in Ellie-playable chapters (sp-common). Loading them first prevents the
+    // missing backpack/skeleton crash seen when respawning as Ellie in a Joel chapter.
+    static const char* const kEllieActors[] = {
+        "ellie-skel", "t1x-ellie-skel", "t1x-ellie-collision", "t1x-ellie-collision-backpack",
+        "craft-backpack-ellie-skel", "craft-backpack-ellie", "prop-backpack-ellie-skel", "prop-backpack-ellie",
+        "t1x-anim-ellie", "t1x-anim-ellie-player", "t1x-anim-ellie-player-gun", "t1x-anim-ellie-player-mm-aim",
+        "t1x-anim-ellie-player-mm-cover", "t1x-anim-ellie-player-mm-shimmy", "t1x-anim-ellie-player-scavenge",
+        "t1x-anim-ellie-player-gestures", "t1x-anim-ellie-melee-common", "t1x-anim-ellie-v-inf-melee",
+        "t1x-anim-ellie-v-thug-melee", "anim-player-gun-ellie", "anim-ellie-player-backpack", "anim-ellie-player-bindpose",
+        "anim-ellie-player-hands", "anim-ellie-player-ladder", "anim-ellie-player-ledge-walk", "anim-ellie-player-mm-aim",
+        "anim-ellie-player-mm-cover", "anim-ellie-player-mm-crouch", "anim-ellie-player-mm-explore", "anim-ellie-player-mm-melee",
+        "anim-ellie-player-mm-tense", "anim-ellie-player-mm-tense-shared", "anim-ellie-player-mm-uneasy",
+        "anim-ellie-player-movement", "anim-ellie-player-movement-combat", "anim-ellie-player-pickups",
+        "anim-ellie-player-throw", "anim-ellie-player-traversal", "anim-ellie-t1x-facial", "anim-melee-ellie-t2",
+        "anim-melee-ellie-inf-t2", "t1x-bow-ellie", "t1x-flashlight-ellie",
+    };
+    static std::atomic<int> s_actorLoadIdx{-1};       // next kEllieActors index to request, -1 idle
+    static ULONGLONG s_respawnAt = 0;                 // deferred respawn time after loading
+    static int s_actorsLoaded = 0;
+
+    static void RunActorLoading()
+    {
+        int i = s_actorLoadIdx;
+        if (i < 0) return;
+        if (i < (int)(sizeof(kEllieActors) / sizeof(kEllieActors[0])))
+        {
+            if (LoadActorByName_Caller && LoadActorByName_Caller(kEllieActors[i], 0, false)) s_actorsLoaded++;
+            s_actorLoadIdx = i + 1;
+            return;
+        }
+        s_actorLoadIdx = -1;
+        s_respawnAt = GetTickCount64() + 6000;        // give streaming time to finish
+    }
+
+    static void RunPendingNatives()
+    {
+        RunActorLoading();
+        if (s_respawnAt && GetTickCount64() >= s_respawnAt) { s_respawnAt = 0; s_pendingRespawn = true; }
+        if (!s_pendingRespawn.exchange(false)) return;
+        char look[64];
+        { std::lock_guard<std::mutex> g(s_pendingLock); strcpy_s(look, s_pendingLook); }
+        if (!ScriptManager_LookupClass) { strcpy_s(s_lastNativeResult, "err no script manager"); return; }
+        if (look[0]) { CurrentOverrideLookID = SID(look); OverrideLookID = true; }
+        else OverrideLookID = false;
+        uintptr_t entry = ScriptManager_LookupClass(SID("spawn-player"), 1);
+        uintptr_t fn = 0;
+        if (!entry || !SafeRead(entry + 8, &fn, 8) || !fn) { strcpy_s(s_lastNativeResult, "err spawn-player not found"); return; }
+        using SpawnPlayer_t = void (*)(uint64_t*, uint32_t, uint64_t*, uint32_t*);
+        uint64_t ret = 0, arg1 = 0; uint32_t arg2 = 0;
+        ((SpawnPlayer_t)fn)(&ret, 2, &arg1, &arg2);
+        sprintf_s(s_lastNativeResult, "spawn-player look=%s ret=%llx", look[0] ? look : "(default)", (unsigned long long)ret);
+    }
+
     // Called from the game's per-frame XInput poll (game main thread).
     static void Tick()
     {
+        RunPendingNatives();
         s_ellieCached = EllieAddr();
         SyncAiGate(s_peerOn || s_recMode == 2);
         if (s_recMode == 1) RecordTick();
@@ -730,6 +797,29 @@ namespace Coop
                 SafeRead(found[i] + 0x1b0, v, sizeof(v));
                 off += sprintf_s(reply + off, replyLen - off, "\n%llx %.2f %.2f %.2f", (unsigned long long)found[i], v[0], v[1], v[2]);
             }
+            return;
+        }
+        if (strncmp(cmd, "becomeellie", 11) == 0)
+        {
+            // Loads Ellie-player packages, then respawns the player with Ellie's look.
+            { std::lock_guard<std::mutex> g(s_pendingLock); strcpy_s(s_pendingLook, "t1x-ellie-costume-01"); }
+            s_actorsLoaded = 0; s_actorLoadIdx = 0;
+            strcpy_s(reply, replyLen, "loading ellie packages, respawn in ~7 s");
+            return;
+        }
+        if (strncmp(cmd, "become", 6) == 0)
+        {
+            // become <lookid> | become default | become  (status). Respawns the player on the next frame.
+            char look[64]{};
+            if (sscanf_s(cmd + 6, "%63s", look, (unsigned)sizeof(look)) == 1)
+            {
+                for (char* c = look; *c; c++) if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_') { strcpy_s(reply, replyLen, "err bad look id"); return; }
+                { std::lock_guard<std::mutex> g(s_pendingLock); strcpy_s(s_pendingLook, strcmp(look, "default") == 0 ? "" : look); }
+                s_pendingRespawn = true;
+                strcpy_s(reply, replyLen, "queued");
+                return;
+            }
+            sprintf_s(reply, replyLen, "last: %s override=%d actorsRequested=%d loadIdx=%d", s_lastNativeResult, (int)OverrideLookID, s_actorsLoaded, s_actorLoadIdx.load());
             return;
         }
         if (strncmp(cmd, "gate", 4) == 0)
