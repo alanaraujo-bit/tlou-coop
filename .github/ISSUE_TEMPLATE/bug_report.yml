@@ -1,41 +1,41 @@
-name: Bug report
-description: Something broke while playing or building
+name: Relatar bug / Bug report
+description: Algo quebrou jogando ou compilando (pode escrever em português ou inglês)
 labels: [bug]
 body:
   - type: textarea
     id: what
     attributes:
-      label: What happened?
-      description: What you did, what you expected, what you got. Screenshots help a lot.
+      label: O que aconteceu?
+      description: O que você fez, o que esperava e o que aconteceu. Prints ajudam muito.
     validations:
       required: true
   - type: dropdown
     id: role
     attributes:
-      label: Your role
-      options: [host (Joel), companion (Ellie), solo / testing]
+      label: Seu papel
+      options: [host (Joel), companion (Ellie), sozinho / testando]
     validations:
       required: true
   - type: input
     id: build
     attributes:
-      label: Game build
-      description: Shown at the bottom-left with the dev overlay (e.g. v3817329 t1xfinal-pc-1.1.3)
+      label: Build do jogo
+      description: Aparece no canto inferior esquerdo com o overlay de dev (ex. v3817329 t1xfinal-pc-1.1.3)
       placeholder: v3817329
     validations:
       required: true
   - type: input
     id: network
     attributes:
-      label: Network
-      placeholder: LAN / Tailscale / ZeroTier / Radmin VPN
+      label: Rede
+      placeholder: Rede local / Tailscale / ZeroTier / Radmin VPN
   - type: input
     id: chapter
     attributes:
-      label: Chapter / task
+      label: Capítulo / tarefa
       placeholder: bills-bil-mainstreet-alley-start
   - type: textarea
     id: logs
     attributes:
-      label: T1X.Coop.log (both PCs if possible)
+      label: T1X.Coop.log (dos dois PCs, se possível)
       render: text

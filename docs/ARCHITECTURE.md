@@ -1,110 +1,114 @@
-# Architecture & reverse-engineering notes
+# Arquitetura e notas de engenharia reversa
 
-Everything here targets **The Last of Us Part I PC v1.1.3, build 3817329** (`tlou-i.exe`). Offsets will move with game updates; patterns from `patterns.hpp` are resolved at runtime, but the hard-coded RVAs listed below are not.
+🇺🇸 [English version](ARCHITECTURE.en.md)
 
-## Big picture
+Tudo aqui vale para **The Last of Us Part I PC v1.1.3, build 3817329** (`tlou-i.exe`). Os offsets mudam com atualizações do jogo: os padrões de `patterns.hpp` são resolvidos em tempo de execução, mas os RVAs fixos listados abaixo não.
+
+## Visão geral
 
 ```
 tlou-i.exe
- └─ winmm.dll (Ultimate ASI Loader) ─ loads ─ T1X.Coop.asi
-      ├─ dllmain.cpp / code_caves.cpp / dmenu.cpp   ← T1X.DebugFeatures base (dev menu, player pointer, text drawing)
-      └─ coop.cpp                                    ← everything co-op
-           ├─ input:   XInput hook (virtual pad), GetForegroundWindow hook (focus), raw-input fixups
-           ├─ tracking: player pointer, companion record slot, actor-heap scanner
-           ├─ puppet:  npc-move-to steering (mode 1) / locator writes + AI gate (mode 0)
-           ├─ peer:    UDP StatePacket v4, trust checks, HUD status line
-           ├─ natives: script-manager lookups, game-thread job queue
-           └─ control: UDP 127.0.0.1:47600 text protocol for tooling
+ └─ winmm.dll (Ultimate ASI Loader) ─ carrega ─ T1X.Coop.asi
+      ├─ dllmain.cpp / code_caves.cpp / dmenu.cpp   ← base T1X.DebugFeatures (menu de debug, ponteiro do jogador, texto na tela)
+      └─ coop.cpp                                    ← tudo do co-op
+           ├─ entrada:   hook de XInput (controle virtual), hook de GetForegroundWindow (foco), ajustes de raw input
+           ├─ rastreio:  ponteiro do jogador, slot do registro da companheira, varredura do heap de atores
+           ├─ fantoche: movimento via npc-move-to (modo 1) / escrita do locator + gate da IA (modo 0)
+           ├─ rede:      StatePacket v4 por UDP, validações, linha de status no HUD
+           ├─ nativas:   lookups no script manager, fila de tarefas na thread do jogo
+           └─ controle:  protocolo de texto em UDP 127.0.0.1:47600 para as ferramentas
 ```
 
-**Golden rule:** the mod must never raise an access violation. The game's crash reporter catches SEH faults before any `__except` in the mod, so every inspection of game memory goes through `ReadProcessMemory`/`WriteProcessMemory` on our own process (`SafeRead`), which fails cleanly.
+**Regra de ouro:** o mod nunca pode gerar uma violação de acesso. O crash reporter do jogo captura falhas SEH antes de qualquer `__except` do mod, então toda leitura da memória do jogo passa por `ReadProcessMemory`/`WriteProcessMemory` no próprio processo (`SafeRead`), que falha sem derrubar nada.
 
-**Second rule:** anything that touches the script manager or calls natives runs on the game thread. `Tick()` runs inside the game's per-frame `XInputGetState(0)` poll; control commands that need the game thread are queued (`RunOnGameThread`) and answered from `Tick()`.
+**Segunda regra:** tudo que mexe no script manager ou chama nativas roda na thread do jogo. `Tick()` roda dentro da leitura de `XInputGetState(0)` que o jogo faz a cada frame; comandos de controle que precisam da thread do jogo entram numa fila (`RunOnGameThread`) e são respondidos de dentro do `Tick()`.
 
-## Input without stealing focus
+## Entrada sem roubar o foco
 
-- `XInputGetState` / `XInputGetCapabilities` / `XInputGetStateEx` are imported **by ordinal** (2 / 4 / 100) from `XINPUT1_4.dll`; the IAT entries are patched. A virtual pad 0 is reported as connected so the game keeps polling it.
-- The game ignores input when it thinks it's unfocused. `GetForegroundWindow` is hooked to return the game window, so tooling (and the companion's automatic dev-menu presses) work while the user is on another monitor.
-- Injected keyboard input is ignored by the game; everything is driven through the virtual pad.
+- `XInputGetState` / `XInputGetCapabilities` / `XInputGetStateEx` são importados **por ordinal** (2 / 4 / 100) de `XINPUT1_4.dll`; as entradas da IAT são substituídas. Um controle virtual 0 é reportado como conectado, para o jogo continuar lendo.
+- O jogo ignora a entrada quando acha que está sem foco. `GetForegroundWindow` é interceptado para retornar a janela do jogo, então as ferramentas (e os toques automáticos do companion no menu de debug) funcionam com a pessoa usando outro monitor.
+- Teclado injetado é ignorado pelo jogo; tudo é feito pelo controle virtual.
 
-## Tracking characters
+## Rastreando personagens
 
-| What | How |
+| O quê | Como |
 |---|---|
-| Player | Hook in the handle resolver (`PlayerPtr` pattern, `cmp [rcx+0x98],edx`) records the player object. |
-| Locator | `+0x1b0` position (float3), `+0x1c0` rotation quaternion. BoundFrame at `+0x180` (0x50 bytes). |
-| Process id | `+0x98` |
-| Crouched | `+0x4a38` (1 when crouched) — also `player-is-crouched?` native |
-| Companion class | Ellie buddy vtable RVA `0x2cf7248` |
-| `Npc::Update` | RVA `0x140c1e8` (gated for the companion in puppet mode 0) |
+| Jogador | Hook no resolvedor de handles (padrão `PlayerPtr`, `cmp [rcx+0x98],edx`) guarda o objeto do jogador. |
+| Locator | `+0x1b0` posição (float3), `+0x1c0` quaternion de rotação. BoundFrame em `+0x180` (0x50 bytes). |
+| Id do processo | `+0x98` |
+| Agachado | `+0x4a38` (1 quando agachado) — também a nativa `player-is-crouched?` |
+| Classe da companheira | vtable da Ellie (buddy) RVA `0x2cf7248` |
+| `Npc::Update` | RVA `0x140c1e8` (bloqueada para a companheira no fantoche modo 0) |
 | `Buddy::Init` | RVA `0x146d2cc` |
+| Objeto de debug da engine | getter RVA `0x3dd86c(0,0)`; `+0x3f2f` liga os overlays de debug (o menu de dev precisa dele = 1) |
 
-Characters **relocate in memory** (the engine compacts its actor heap). The stable handle is the engine's process record: a slot holding the current object pointer twice (`slot`, `slot+8`), with an exe vtable 0x38 bytes before it. `FindEllieSlot()` scans the actor heap for such pairs pointing at an object with the companion vtable; `EllieAddr()` dereferences and validates it every frame. After the player respawns (e.g. as Ellie) the player can live in another allocation, so the scanner remembers the actor-heap allocation and falls back to a full sweep.
+Os personagens **mudam de endereço na memória** (a engine compacta o heap de atores). O handle estável é o registro de processo da engine: um slot que guarda o ponteiro atual do objeto duas vezes (`slot`, `slot+8`), com um cabeçalho em `slot-0x40` cujo byte mais alto é `0x7f` (o qword em `-0x38` varia). `FindEllieSlot()` varre o heap de atores atrás desses pares apontando pra um objeto com a vtable da companheira; `EllieAddr()` desreferencia e valida a cada frame. Depois que o jogador reespawna (por exemplo como Ellie), ele pode ir pra outra alocação, então o mod guarda a alocação do heap de atores antes do respawn e, se precisar, faz uma varredura completa.
 
-## Playing as Ellie
+## Jogando de Ellie
 
-The game's own playable-Ellie path is a look-override respawn:
+O caminho do próprio jogo para a Ellie jogável é um respawn com troca de visual:
 
-1. Pre-load Ellie-player actor packages (`t1x-ellie-skel`, `t1x-anim-ellie-player`, …) with `LoadActorByName`.
-2. Override the player look id with `t1x-ellie-costume-01` (the `ReadCurrentLookID` hook).
-3. Call the native `spawn-player` — **only while the game is paused** (dev menu open). An unpaused respawn crashes inside the camera / look-at HUD update.
+1. Pré-carregar os pacotes da Ellie jogável (`t1x-ellie-skel`, `t1x-anim-ellie-player`, …) com `LoadActorByName`.
+2. Trocar o look id do jogador por `t1x-ellie-costume-01` (hook do `ReadCurrentLookID`).
+3. Chamar a nativa `spawn-player` — **só com o jogo pausado** (menu de debug aberto). Um respawn sem pausa crasha dentro da atualização da câmera / do HUD de "olhar para".
 
-`Role = companion` automates this ~8 s after a level loads.
+`Role = companion` faz isso sozinho ~8 s depois de uma fase carregar.
 
-## Puppet
+## Fantoche
 
-- **Mode 1 (default):** AI stays on. Every 250 ms the mod calls `npc-move-to(npc, BoundFrame*, speed, int, symbol, bool, bool, symbol)` towards the remote position. Speed index follows the remote velocity (0 ≈ 1.2 m/s walk, 1 ≈ 1.6 m/s, 2 ≈ 2.3 m/s run). Drift > 8 m teleports by writing the locator.
-- **Mode 0:** `Npc::Update` is skipped for the companion (gate on `rcx == companion`) and the locator is written every frame. Animation still reacts to motion, but she can't path or react.
+- **Modo 1 (padrão):** a IA fica ligada. A cada 250 ms o mod chama `npc-move-to(npc, BoundFrame*, velocidade, int, símbolo, bool, bool, símbolo)` em direção à posição remota. O índice de velocidade segue a velocidade do jogador remoto (0 ≈ 1,2 m/s andando, 1 ≈ 1,6 m/s, 2 ≈ 2,3 m/s correndo). Distância > 8 m teleporta escrevendo o locator.
+- **Modo 0:** `Npc::Update` é pulada para a companheira (gate em `rcx == companheira`) e o locator é escrito a cada frame. A animação ainda reage ao movimento, mas ela não navega nem reage.
 
-A world-space BoundFrame is `{0x7fcccccc, 0x7fcccccc, …, +0x2c = 1.0f, +0x30 = position, +0x40 = quaternion}`.
+Um BoundFrame em espaço de mundo é `{0x7fcccccc, 0x7fcccccc, …, +0x2c = 1.0f, +0x30 = posição, +0x40 = quaternion}`.
 
-## Script natives
+## Nativas de script
 
-`ScriptManager_LookupClass(SID(name), 0)` returns an entry whose `+8` is a native `void fn(uint64_t* ret, uint32_t argc, uint64_t* argv)`. Arguments are 8-byte slots: SIDs (`StringId64`), integers, floats in the low 32 bits, or pointers. Useful ones found so far:
+`ScriptManager_LookupClass(SID(nome), 0)` devolve uma entrada cujo `+8` é uma nativa `void fn(uint64_t* ret, uint32_t argc, uint64_t* argv)`. Os argumentos são slots de 8 bytes: SIDs (`StringId64`), inteiros, floats nos 32 bits baixos, ou ponteiros. As úteis encontradas até agora:
 
-| Native | Notes |
+| Nativa | Notas |
 |---|---|
-| `spawn-player` | `(ret, 2, &0, &0)`; paused only |
-| `npc-move-to` | see puppet; returns 1 on success |
-| `npc-set-demeanor` | `(npc, demeanorIndex, force)` — Ellie has 6 demeanors; none is a verified crouch |
-| `get-player-health` | returns an int |
-| `player-is-crouched?`, `character-is-crouched?` | the latter never reports the companion as crouched |
-| `task-get-current-symbol` | SID of the current task |
-| ⚠️ `get-player-max-health` | crashed when called with no args |
-| `task-play-debug!` | returns 1 but does nothing in-game |
+| `spawn-player` | `(ret, 2, &0, &0)`; só pausado |
+| `npc-move-to` | ver fantoche; retorna 1 se deu certo |
+| `npc-set-demeanor` | `(npc, índiceDoDemeanor, force)` — a Ellie tem 6 demeanors; nenhum é um agachar confirmado |
+| `get-player-health` | retorna um inteiro |
+| `player-is-crouched?`, `character-is-crouched?` | a segunda nunca reporta a companheira como agachada |
+| `task-get-current-symbol` | SID da tarefa atual |
+| ⚠️ `get-player-max-health` | crashou quando chamada sem argumentos |
+| `task-play-debug!` | retorna 1 mas não faz nada no jogo |
 
-The `call` control command runs any native: `call npc-move-to s:ellie p:x,y,z i:1 i:0 s:none i:0 i:0 i:0`. Enable the engine's debug console (`bShowDebugConsole = true`) to get its script errors in `T1X.Coop.console.log` — that's how argument lists were discovered.
+O comando de controle `call` roda qualquer nativa: `call npc-move-to s:ellie p:x,y,z i:1 i:0 s:none i:0 i:0 i:0`. Ligue o console de debug da engine (`bShowDebugConsole = true`) pra ver os erros de script em `T1X.Coop.console.log` — foi assim que as listas de argumentos foram descobertas.
 
-## Network
+## Rede
 
-`StatePacket` (packed, 96 bytes): `magic 'TLCO'`, `version 4`, `kind`, `seq`, `pos[3]`, `rot[4]`, `flags` (bit0 crouched), `task[48]` (display-only, sanitised), `health`. Receiver checks: exact size, source IP == configured peer, magic, version, finite and sane position, unit-length quaternion. Latest sequence wins; stale after 500 ms.
+`StatePacket` (empacotado, 96 bytes): `magic 'TLCO'`, `version 4`, `kind`, `seq`, `pos[3]`, `rot[4]`, `flags` (bit0 agachado), `task[48]` (só exibição, sanitizado), `health`. Validações na recepção: tamanho exato, IP de origem == parceiro configurado, magic, versão, posição finita e plausível, quaternion unitário. A sequência mais nova vale; o estado expira em 500 ms.
 
-## Control protocol (tooling)
+## Protocolo de controle (ferramentas)
 
-Text over UDP `127.0.0.1:47600` (loopback only). Highlights:
+Texto em UDP `127.0.0.1:47600` (só loopback). Principais comandos:
 
-| Command | |
+| Comando | |
 |---|---|
-| `ping`, `pos`, `base` | sanity |
-| `pad <hexbtn> lx ly rx ry lt rt ms` | virtual pad |
-| `ellie find` / `ellie` | locate / show companion |
-| `net start <ip> <port> [localport]`, `net` | peer link |
-| `puppet [0|1] [crouch on|off]` | puppet mode |
-| `rec start|stop|save <n>`, `play <n> [loop]` | record/replay the local player |
-| `becomeellie`, `become <look>` | respawn as Ellie (sequenced, paused) |
-| `call <native> args…`, `native? <names…>` | natives |
-| `readf/readq/writef/writeq`, `snap/diff`, `tri`, `refs`, `findnear`, `vtfunc`, `chars`, `qfind` | memory research |
-| `label <text>` | big on-screen label |
+| `ping`, `pos`, `base` | checagens |
+| `pad <botõesHex> lx ly rx ry lt rt ms` | controle virtual |
+| `ellie find` / `ellie` | localizar / mostrar a companheira |
+| `net start <ip> <porta> [portaLocal]`, `net` | rede |
+| `puppet [0|1] [crouch on|off]` | modo do fantoche |
+| `rec start|stop|save <n>`, `play <n> [loop]` | gravar/reproduzir o jogador local |
+| `becomeellie`, `become <look>` | reespawnar como Ellie (em sequência, pausado) |
+| `call <nativa> args…`, `native? <nomes…>` | nativas |
+| `devflags [offHex valor]` | ler/ligar os flags de debug da engine (`devflags 3f2f 0` = tela limpa) |
+| `readf/readq/writef/writeq`, `snap/diff`, `tri`, `refs`, `findnear`, `vtfunc`, `chars`, `qfind` | pesquisa de memória |
+| `label <texto>` | texto grande na tela |
 
-## Tooling (`tools/`)
+## Ferramentas (`tools/`)
 
-- `coopctl.ps1` — send one control command. `pad.ps1` — pad macros. `restart-game.ps1`, `play-task.ps1` — dev loop.
-- `fakepeer.ps1` — replays a recorded track as a second PC over real UDP (`net start 127.0.0.1 47601 47602` on the game side). `-Static x,y,z`, `-Health`, `-Task` for staging.
-- `capture-burst.ps1` — screen frames for GIFs.
-- `re/` — `disasm.py`, `strxref.py`, `dispxref.py`, `vtfind.py`, `memscan.py`, Ghidra headless scripts and `decomp.ps1` (stdin **must** be redirected from a file or the JVM dies when the decompiler starts).
+- `coopctl.ps1` — manda um comando de controle. `pad.ps1` — macros de controle. `restart-game.ps1`, `play-task.ps1` — ciclo de desenvolvimento.
+- `fakepeer.ps1` — reproduz uma gravação como se fosse um segundo PC, por UDP de verdade (`net start 127.0.0.1 47601 47602` no lado do jogo). `-Static x,y,z`, `-Health`, `-Task` pra montar cenas.
+- `cleanshot.ps1` — captura em resolução cheia sem overlays de debug. `capture-burst.ps1` — quadros pra GIFs.
+- `re/` — `disasm.py`, `strxref.py`, `dispxref.py`, `vtfind.py`, `memscan.py`, scripts headless do Ghidra e `decomp.ps1` (o stdin **precisa** vir de um arquivo, senão a JVM morre quando o decompilador inicia).
 
-## Open problems
+## Problemas em aberto
 
-1. **Companion crouch/aim.** The remote crouch flag arrives; the NPC won't crouch on command. Leads: buddy stealth logic mirrors the player's crouch only in encounters; a user saw her crouch once while walking under one of the `npc-move-to` symbol variants (unconfirmed which).
-2. **Joel model for the puppet.** Forcing Joel's look onto the female buddy makes her spawn fail (skeleton/archetype mismatch). Needs a male buddy archetype spawned in the level.
-3. **Shared world.** Enemies, deaths/checkpoints and pickups are still per-PC.
+1. **Agachar/mirar da companheira.** A flag de agachado do parceiro chega pela rede; a NPC não agacha sob comando. Pistas: a lógica de furtividade da buddy só imita o agachar do jogador em encontros; uma pessoa viu ela agachar uma vez andando sob uma das variantes de símbolo do `npc-move-to` (não confirmado qual).
+2. **Modelo do Joel no fantoche.** Forçar o visual do Joel na buddy feminina faz o spawn dela falhar (esqueleto/arquétipo incompatível). Precisa de um arquétipo de buddy masculino spawnado na fase.
+3. **Mundo compartilhado.** Inimigos, mortes/checkpoints e itens ainda são separados em cada PC.

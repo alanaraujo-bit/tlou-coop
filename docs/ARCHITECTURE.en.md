@@ -1,0 +1,112 @@
+# Architecture & reverse-engineering notes
+
+🇧🇷 [Versão em português](ARCHITECTURE.md)
+
+Everything here targets **The Last of Us Part I PC v1.1.3, build 3817329** (`tlou-i.exe`). Offsets will move with game updates; patterns from `patterns.hpp` are resolved at runtime, but the hard-coded RVAs listed below are not.
+
+## Big picture
+
+```
+tlou-i.exe
+ └─ winmm.dll (Ultimate ASI Loader) ─ loads ─ T1X.Coop.asi
+      ├─ dllmain.cpp / code_caves.cpp / dmenu.cpp   ← T1X.DebugFeatures base (dev menu, player pointer, text drawing)
+      └─ coop.cpp                                    ← everything co-op
+           ├─ input:   XInput hook (virtual pad), GetForegroundWindow hook (focus), raw-input fixups
+           ├─ tracking: player pointer, companion record slot, actor-heap scanner
+           ├─ puppet:  npc-move-to steering (mode 1) / locator writes + AI gate (mode 0)
+           ├─ peer:    UDP StatePacket v4, trust checks, HUD status line
+           ├─ natives: script-manager lookups, game-thread job queue
+           └─ control: UDP 127.0.0.1:47600 text protocol for tooling
+```
+
+**Golden rule:** the mod must never raise an access violation. The game's crash reporter catches SEH faults before any `__except` in the mod, so every inspection of game memory goes through `ReadProcessMemory`/`WriteProcessMemory` on our own process (`SafeRead`), which fails cleanly.
+
+**Second rule:** anything that touches the script manager or calls natives runs on the game thread. `Tick()` runs inside the game's per-frame `XInputGetState(0)` poll; control commands that need the game thread are queued (`RunOnGameThread`) and answered from `Tick()`.
+
+## Input without stealing focus
+
+- `XInputGetState` / `XInputGetCapabilities` / `XInputGetStateEx` are imported **by ordinal** (2 / 4 / 100) from `XINPUT1_4.dll`; the IAT entries are patched. A virtual pad 0 is reported as connected so the game keeps polling it.
+- The game ignores input when it thinks it's unfocused. `GetForegroundWindow` is hooked to return the game window, so tooling (and the companion's automatic dev-menu presses) work while the user is on another monitor.
+- Injected keyboard input is ignored by the game; everything is driven through the virtual pad.
+
+## Tracking characters
+
+| What | How |
+|---|---|
+| Player | Hook in the handle resolver (`PlayerPtr` pattern, `cmp [rcx+0x98],edx`) records the player object. |
+| Locator | `+0x1b0` position (float3), `+0x1c0` rotation quaternion. BoundFrame at `+0x180` (0x50 bytes). |
+| Process id | `+0x98` |
+| Crouched | `+0x4a38` (1 when crouched) — also `player-is-crouched?` native |
+| Companion class | Ellie buddy vtable RVA `0x2cf7248` |
+| `Npc::Update` | RVA `0x140c1e8` (gated for the companion in puppet mode 0) |
+| `Buddy::Init` | RVA `0x146d2cc` |
+
+Characters **relocate in memory** (the engine compacts its actor heap). The stable handle is the engine's process record: a slot holding the current object pointer twice (`slot`, `slot+8`), with an exe vtable 0x38 bytes before it. `FindEllieSlot()` scans the actor heap for such pairs pointing at an object with the companion vtable; `EllieAddr()` dereferences and validates it every frame. After the player respawns (e.g. as Ellie) the player can live in another allocation, so the scanner remembers the actor-heap allocation and falls back to a full sweep.
+
+## Playing as Ellie
+
+The game's own playable-Ellie path is a look-override respawn:
+
+1. Pre-load Ellie-player actor packages (`t1x-ellie-skel`, `t1x-anim-ellie-player`, …) with `LoadActorByName`.
+2. Override the player look id with `t1x-ellie-costume-01` (the `ReadCurrentLookID` hook).
+3. Call the native `spawn-player` — **only while the game is paused** (dev menu open). An unpaused respawn crashes inside the camera / look-at HUD update.
+
+`Role = companion` automates this ~8 s after a level loads.
+
+## Puppet
+
+- **Mode 1 (default):** AI stays on. Every 250 ms the mod calls `npc-move-to(npc, BoundFrame*, speed, int, symbol, bool, bool, symbol)` towards the remote position. Speed index follows the remote velocity (0 ≈ 1.2 m/s walk, 1 ≈ 1.6 m/s, 2 ≈ 2.3 m/s run). Drift > 8 m teleports by writing the locator.
+- **Mode 0:** `Npc::Update` is skipped for the companion (gate on `rcx == companion`) and the locator is written every frame. Animation still reacts to motion, but she can't path or react.
+
+A world-space BoundFrame is `{0x7fcccccc, 0x7fcccccc, …, +0x2c = 1.0f, +0x30 = position, +0x40 = quaternion}`.
+
+## Script natives
+
+`ScriptManager_LookupClass(SID(name), 0)` returns an entry whose `+8` is a native `void fn(uint64_t* ret, uint32_t argc, uint64_t* argv)`. Arguments are 8-byte slots: SIDs (`StringId64`), integers, floats in the low 32 bits, or pointers. Useful ones found so far:
+
+| Native | Notes |
+|---|---|
+| `spawn-player` | `(ret, 2, &0, &0)`; paused only |
+| `npc-move-to` | see puppet; returns 1 on success |
+| `npc-set-demeanor` | `(npc, demeanorIndex, force)` — Ellie has 6 demeanors; none is a verified crouch |
+| `get-player-health` | returns an int |
+| `player-is-crouched?`, `character-is-crouched?` | the latter never reports the companion as crouched |
+| `task-get-current-symbol` | SID of the current task |
+| ⚠️ `get-player-max-health` | crashed when called with no args |
+| `task-play-debug!` | returns 1 but does nothing in-game |
+
+The `call` control command runs any native: `call npc-move-to s:ellie p:x,y,z i:1 i:0 s:none i:0 i:0 i:0`. Enable the engine's debug console (`bShowDebugConsole = true`) to get its script errors in `T1X.Coop.console.log` — that's how argument lists were discovered.
+
+## Network
+
+`StatePacket` (packed, 96 bytes): `magic 'TLCO'`, `version 4`, `kind`, `seq`, `pos[3]`, `rot[4]`, `flags` (bit0 crouched), `task[48]` (display-only, sanitised), `health`. Receiver checks: exact size, source IP == configured peer, magic, version, finite and sane position, unit-length quaternion. Latest sequence wins; stale after 500 ms.
+
+## Control protocol (tooling)
+
+Text over UDP `127.0.0.1:47600` (loopback only). Highlights:
+
+| Command | |
+|---|---|
+| `ping`, `pos`, `base` | sanity |
+| `pad <hexbtn> lx ly rx ry lt rt ms` | virtual pad |
+| `ellie find` / `ellie` | locate / show companion |
+| `net start <ip> <port> [localport]`, `net` | peer link |
+| `puppet [0|1] [crouch on|off]` | puppet mode |
+| `rec start|stop|save <n>`, `play <n> [loop]` | record/replay the local player |
+| `becomeellie`, `become <look>` | respawn as Ellie (sequenced, paused) |
+| `call <native> args…`, `native? <names…>` | natives |
+| `readf/readq/writef/writeq`, `snap/diff`, `tri`, `refs`, `findnear`, `vtfunc`, `chars`, `qfind` | memory research |
+| `label <text>` | big on-screen label |
+
+## Tooling (`tools/`)
+
+- `coopctl.ps1` — send one control command. `pad.ps1` — pad macros. `restart-game.ps1`, `play-task.ps1` — dev loop.
+- `fakepeer.ps1` — replays a recorded track as a second PC over real UDP (`net start 127.0.0.1 47601 47602` on the game side). `-Static x,y,z`, `-Health`, `-Task` for staging.
+- `capture-burst.ps1` — screen frames for GIFs.
+- `re/` — `disasm.py`, `strxref.py`, `dispxref.py`, `vtfind.py`, `memscan.py`, Ghidra headless scripts and `decomp.ps1` (stdin **must** be redirected from a file or the JVM dies when the decompiler starts).
+
+## Open problems
+
+1. **Companion crouch/aim.** The remote crouch flag arrives; the NPC won't crouch on command. Leads: buddy stealth logic mirrors the player's crouch only in encounters; a user saw her crouch once while walking under one of the `npc-move-to` symbol variants (unconfirmed which).
+2. **Joel model for the puppet.** Forcing Joel's look onto the female buddy makes her spawn fail (skeleton/archetype mismatch). Needs a male buddy archetype spawned in the level.
+3. **Shared world.** Enemies, deaths/checkpoints and pickups are still per-PC.

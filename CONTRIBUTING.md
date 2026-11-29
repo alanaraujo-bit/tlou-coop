@@ -1,23 +1,25 @@
-# Contributing to TLOU Co-op
+# Contribuindo com o TLOU Co-op
 
-Thanks for wanting to help! This is a reverse-engineering-heavy community project, so every kind of help counts: testing with a friend, research notes, code, docs and screenshots.
+🇺🇸 [English version](CONTRIBUTING.en.md)
 
-## Good first contributions
+Valeu por querer ajudar! Este é um projeto da comunidade com muita engenharia reversa, então todo tipo de ajuda conta: testar com um amigo, notas de pesquisa, código, documentação e prints.
 
-- **Test with a friend** and open an issue with what worked, what didn't, your network setup (LAN / Tailscale / ZeroTier / Radmin) and `T1X.Coop.log` from both PCs.
-- **Pick an open problem** from [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#open-problems) — companion crouch/aim is the most wanted.
-- **Map more natives**: find argument lists with the debug console and add them to the table in the architecture doc.
+## Boas primeiras contribuições
 
-## Ground rules
+- **Teste com um amigo** e abra uma issue contando o que funcionou, o que não funcionou, como vocês se conectaram (rede local / Tailscale / ZeroTier / Radmin) e o `T1X.Coop.log` dos dois PCs.
+- **Pegue um problema em aberto** do [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#problemas-em-aberto) — agachar/mirar da companheira é o mais procurado.
+- **Mapeie mais nativas**: descubra listas de argumentos com o console de debug e adicione na tabela do documento de arquitetura.
 
-1. **Never let the mod fault.** Read/write game memory only through `SafeRead` / `WriteProcessMemory`; the game's crash reporter runs before any `__except`.
-2. **Script natives and the script manager run on the game thread** (`Tick()` / `RunOnGameThread`).
-3. **Trust boundary:** anything from the network is untrusted — validate size, source and values like `PeerRecvThread` does.
-4. **No game assets or code** in the repo, and no help with piracy. You need a legitimate copy of the game.
-5. Keep changes small and focused; explain *why* in the PR, with evidence (log lines, screenshots, before/after).
+## Regras básicas
 
-## Dev setup
+1. **O mod nunca pode gerar falha.** Leia/escreva a memória do jogo só com `SafeRead` / `WriteProcessMemory`; o crash reporter do jogo roda antes de qualquer `__except`.
+2. **Nativas de script e o script manager rodam na thread do jogo** (`Tick()` / `RunOnGameThread`).
+3. **Fronteira de confiança:** tudo que vem da rede é não confiável — valide tamanho, origem e valores como o `PeerRecvThread` faz.
+4. **Nada de assets ou código do jogo** no repositório, e nenhuma ajuda com pirataria. É preciso ter uma cópia legítima do jogo.
+5. Mudanças pequenas e focadas; explique o *porquê* no PR, com evidências (linhas de log, prints, antes/depois).
 
-See **Building from source** in the [README](README.md#building-from-source). Clone with `--recursive` (inipp is a submodule). The tools assume the repo sits inside the game folder, or that `$env:TLOU_DIR` points to it.
+## Ambiente de desenvolvimento
 
-Commit messages: short imperative summary line, then details.
+Veja **Compilando** no [README](README.md#compilando). Clone com `--recursive` (o inipp é um submódulo). As ferramentas assumem que o repositório está dentro da pasta do jogo, ou que `$env:TLOU_DIR` aponta pra ela.
+
+Mensagens de commit: uma linha curta no imperativo, depois os detalhes.

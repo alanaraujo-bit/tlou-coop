@@ -1,15 +1,15 @@
-name: Feature / research note
-description: An idea, or something you found while reverse engineering
+name: Ideia / descoberta de pesquisa
+description: Uma ideia, ou algo que você descobriu fazendo engenharia reversa (português ou inglês)
 labels: [research]
 body:
   - type: textarea
     id: idea
     attributes:
-      label: What is it?
-      description: The feature, or the finding (offsets, natives, behaviour) with evidence.
+      label: O que é?
+      description: A funcionalidade, ou a descoberta (offsets, nativas, comportamento) com evidências.
     validations:
       required: true
   - type: textarea
     id: how
     attributes:
-      label: How could it work / how did you find it?
+      label: Como poderia funcionar / como você descobriu?
