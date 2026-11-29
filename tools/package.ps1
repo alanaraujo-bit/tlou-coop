@@ -18,6 +18,9 @@ bExtendedDebugMenu = true
 PeerIP = 0.0.0.0
 Port = 47601
 AutoStart = 1
+; host = joga de Joel, companion = joga de Ellie
+Role = host
 "@
 Compress-Archive -Path "$out\*" -DestinationPath (Join-Path $repo 'dist\TLOU-Coop-v0.zip') -Force
 Get-ChildItem (Join-Path $repo 'dist') -Recurse | Select-Object FullName, Length
+

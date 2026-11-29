@@ -1,8 +1,12 @@
 TLOU Co-op (versão de teste v0) — The Last of Us Part I (PC, versão 1.1.3 / build 3817329)
 
 O QUE FAZ AGORA
-- Cada jogador joga com o Joel no próprio PC, no mesmo capítulo.
-- A Ellie no seu jogo copia a posição e a direção do Joel do seu amigo (e vice-versa).
+- Um jogador é o HOST (joga de Joel). O outro é o COMPANION (joga de Ellie).
+- No PC do companion, ao carregar o capítulo, o jogo pausa sozinho por ~10 s e
+  troca o jogador para a Ellie.
+- A Ellie no PC do host é controlada pelo companion (posição e direção).
+- No PC do companion, quem representa o host ainda aparece com o modelo da Ellie
+  (trocar para o modelo do Joel é a próxima etapa).
 - Com a conexão ativa, a IA da Ellie é desligada: ela só se move como o outro jogador.
   As falas do roteiro continuam. Inimigos e progresso ainda NÃO são sincronizados.
   Esta versão serve para testar a conexão e a sincronização.
@@ -16,6 +20,8 @@ INSTALAÇÃO (nos dois PCs)
    - Pela internet: usem uma VPN de jogos (Tailscale, ZeroTier ou Radmin VPN)
      e coloquem o IP que ela mostra para o outro PC.
    - A porta (Port) tem que ser igual nos dois. Padrão: 47601 (UDP).
+   - Role = host  no PC de quem joga de Joel.
+     Role = companion  no PC de quem joga de Ellie.
 4. Se o Firewall do Windows perguntar, permita o jogo em redes privadas.
 
 COMO JOGAR

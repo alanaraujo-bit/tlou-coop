@@ -674,11 +674,59 @@ namespace Coop
         s_respawnAt = GetTickCount64() + 6000;        // give streaming time to finish
     }
 
+    // Become-Ellie sequence. Respawning the player is only stable while the game is paused (the camera
+    // otherwise touches the half-initialised new player), so pause via the dev menu around it.
+    static std::atomic<int> s_seqState{0};            // 0 idle, 1 opening menu, 2 loading/respawning, 3 closing
+    static ULONGLONG s_seqAt = 0;
+    static std::atomic<bool> s_respawnDone{false};
+    static bool s_autoBecome = false;                 // Role=companion: run the sequence after each level load
+    static uint64_t s_lastPlayerSeen = 0;
+    static ULONGLONG s_playerSeenAt = 0;
+
+    static void HoldPad(uint16_t buttons, ULONGLONG ms)
+    {
+        std::lock_guard<std::mutex> g(s_padLock);
+        s_pad = { buttons, 0, 0, 0, 0, 0, 0 };
+        s_padUntil = GetTickCount64() + ms;
+    }
+    constexpr uint16_t kDevMenuCombo = 0x0020 | 0x0040;   // Back + LS
+
+    static void StartBecomeEllie()
+    {
+        { std::lock_guard<std::mutex> g(s_pendingLock); strcpy_s(s_pendingLook, "t1x-ellie-costume-01"); }
+        s_respawnDone = false;
+        HoldPad(kDevMenuCombo, 400);
+        s_seqState = 1; s_seqAt = GetTickCount64() + 1200;
+    }
+
+    static void RunBecomeSequence()
+    {
+        ULONGLONG now = GetTickCount64();
+        // Auto-trigger for the companion role: a new player object appeared (level load / respawn by game).
+        float p[3];
+        if (s_autoBecome && s_seqState == 0 && ReadPlayerPos(p))
+        {
+            if (!s_lastPlayerSeen) { s_lastPlayerSeen = 1; s_playerSeenAt = now; }
+            else if (s_lastPlayerSeen == 1 && now - s_playerSeenAt > 8000) { s_lastPlayerSeen = 2; StartBecomeEllie(); }
+        }
+        else if (!ReadPlayerPos(p)) s_lastPlayerSeen = 0;   // back to menu / loading: arm again
+
+        switch (s_seqState.load())
+        {
+        case 1: if (now >= s_seqAt) { s_actorsLoaded = 0; s_actorLoadIdx = 0; s_seqState = 2; } break;
+        case 2: if (s_respawnDone) { s_seqState = 3; s_seqAt = now + 1500; } break;
+        case 3: if (now >= s_seqAt) { HoldPad(kDevMenuCombo, 400); s_seqState = 0; } break;
+        }
+    }
+
     static void RunPendingNatives()
     {
+        RunBecomeSequence();
         RunActorLoading();
         if (s_respawnAt && GetTickCount64() >= s_respawnAt) { s_respawnAt = 0; s_pendingRespawn = true; }
         if (!s_pendingRespawn.exchange(false)) return;
+        float tmp[3];
+        if (!ReadPlayerPos(tmp)) { strcpy_s(s_lastNativeResult, "err no player (not in a level)"); return; }
         char look[64];
         { std::lock_guard<std::mutex> g(s_pendingLock); strcpy_s(look, s_pendingLook); }
         if (!ScriptManager_LookupClass) { strcpy_s(s_lastNativeResult, "err no script manager"); return; }
@@ -691,6 +739,7 @@ namespace Coop
         uint64_t ret = 0, arg1 = 0; uint32_t arg2 = 0;
         ((SpawnPlayer_t)fn)(&ret, 2, &arg1, &arg2);
         sprintf_s(s_lastNativeResult, "spawn-player look=%s ret=%llx", look[0] ? look : "(default)", (unsigned long long)ret);
+        s_respawnDone = true;
     }
 
     // Called from the game's per-frame XInput poll (game main thread).
@@ -801,10 +850,10 @@ namespace Coop
         }
         if (strncmp(cmd, "becomeellie", 11) == 0)
         {
-            // Loads Ellie-player packages, then respawns the player with Ellie's look.
-            { std::lock_guard<std::mutex> g(s_pendingLock); strcpy_s(s_pendingLook, "t1x-ellie-costume-01"); }
-            s_actorsLoaded = 0; s_actorLoadIdx = 0;
-            strcpy_s(reply, replyLen, "loading ellie packages, respawn in ~7 s");
+            // Pauses (dev menu), loads Ellie-player packages, respawns the player as Ellie, unpauses.
+            if (s_seqState != 0) { strcpy_s(reply, replyLen, "busy"); return; }
+            StartBecomeEllie();
+            strcpy_s(reply, replyLen, "pausing, loading ellie packages, respawn, unpause (~10 s)");
             return;
         }
         if (strncmp(cmd, "become", 6) == 0)
@@ -1116,6 +1165,10 @@ namespace Coop
         wchar_t wip[64]{};
         GetPrivateProfileStringW(L"Coop", L"PeerIP", L"", wip, 64, ini);
         UINT port = GetPrivateProfileIntW(L"Coop", L"Port", 47601, ini);
+        wchar_t role[32]{};
+        GetPrivateProfileStringW(L"Coop", L"Role", L"host", role, 32, ini);
+        s_autoBecome = _wcsicmp(role, L"companion") == 0;
+        LOG(L"Coop: role %s\n", s_autoBecome ? L"companion (plays Ellie)" : L"host (plays Joel)");
         if (GetPrivateProfileIntW(L"Coop", L"AutoStart", 0, ini) && wip[0])
         {
             char ip[64]{}; WideCharToMultiByte(CP_UTF8, 0, wip, -1, ip, sizeof(ip), nullptr, nullptr);
