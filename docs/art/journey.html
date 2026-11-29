@@ -1,0 +1,91 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Oswald:wght@500;700&family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+  :root { --bg:#0d100c; --card:#151a13; --line:#2a3324; --txt:#e9ecdf; --mut:#9aa48c; --green:#8fd16a; --amber:#f2b84b; --red:#e2604f; --blue:#6fb3e6; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { width:2000px; background:var(--bg); color:var(--txt); font-family:Inter, Segoe UI, sans-serif; padding:56px 60px 64px; }
+  .kicker { font-family:Oswald; letter-spacing:.35em; color:var(--green); font-size:22px; text-transform:uppercase; }
+  h1 { font-family:Oswald; font-weight:700; font-size:66px; letter-spacing:.02em; margin:6px 0 10px; }
+  .sub { color:var(--mut); font-size:24px; margin-bottom:40px; }
+  .track { position:relative; display:grid; grid-template-columns:repeat(4,1fr); gap:28px; }
+  .track:before { content:""; position:absolute; left:3%; right:3%; top:30px; height:6px; border-radius:3px;
+    background:linear-gradient(90deg,var(--mut) 0%,var(--mut) 25%,var(--green) 25%,var(--green) 50%,var(--amber) 50%,var(--amber) 75%,var(--blue) 75%); opacity:.85; }
+  .step { position:relative; display:flex; flex-direction:column; }
+  .dot { width:66px; height:66px; border-radius:50%; display:grid; place-items:center; font-family:Oswald; font-size:30px; font-weight:700;
+    margin:0 auto 22px; position:relative; z-index:1; color:#0d100c; box-shadow:0 0 0 8px var(--bg); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:18px; overflow:hidden; flex:1; }
+  .card img { width:100%; height:250px; object-fit:cover; display:block; border-bottom:1px solid var(--line); }
+  .body { padding:22px 24px 26px; }
+  .tag { font-family:Oswald; font-size:19px; letter-spacing:.2em; text-transform:uppercase; }
+  .card h2 { font-size:31px; font-weight:800; margin:6px 0 12px; line-height:1.15; }
+  .card p { color:var(--mut); font-size:19px; line-height:1.5; }
+  ul { list-style:none; margin-top:12px; }
+  li { font-size:18.5px; line-height:1.55; padding-left:28px; position:relative; color:#d4dac8; }
+  li:before { position:absolute; left:0; top:0; font-weight:800; }
+  li.ok:before { content:"✓"; color:var(--green); }
+  li.wip:before { content:"◐"; color:var(--amber); }
+  li.todo:before { content:"○"; color:var(--mut); }
+  li.goal:before { content:"★"; color:var(--blue); }
+  .s1 .dot { background:var(--mut); } .s1 .tag { color:var(--mut); }
+  .s2 .dot { background:var(--green); } .s2 .tag { color:var(--green); }
+  .s3 .dot { background:var(--amber); } .s3 .tag { color:var(--amber); }
+  .s4 .dot { background:var(--blue); } .s4 .tag { color:var(--blue); }
+  .s2 .card { border-color:#4c6d39; box-shadow:0 0 0 2px #2c3f21 inset; }
+  .roadmap { background:linear-gradient(135deg,#1a2016,#12160f); }
+  .roadmap .grid { padding:26px 24px 8px; }
+  .bar { margin:0 0 15px; }
+  .bar .l { display:flex; justify-content:space-between; font-size:17.5px; color:#d4dac8; margin-bottom:6px; }
+  .bar .t { height:10px; background:#232b1e; border-radius:5px; overflow:hidden; }
+  .bar .f { height:100%; border-radius:5px; background:var(--amber); }
+  .foot { margin-top:34px; display:flex; justify-content:space-between; color:var(--mut); font-size:18px; }
+  .foot b { color:var(--txt); }
+</style></head>
+<body>
+  <div class="kicker">TLOU Co-op · project journey</div>
+  <h1>From a solo story to playing it together</h1>
+  <div class="sub">An open-source, community reverse-engineering effort to add campaign co-op to The Last of Us Part I on PC.</div>
+
+  <div class="track">
+    <div class="step s1"><div class="dot">1</div><div class="card">
+      <img src="../images/journey/01-before-solo.jpg">
+      <div class="body"><div class="tag">Where we started</div><h2>One player. Ellie is AI.</h2>
+        <p>No multiplayer code for the campaign, no mod tools, a closed engine. Ellie is a scripted companion only the game controls.</p>
+        <ul><li class="todo">No netcode in gameplay</li><li class="todo">No SDK, compiled scripts</li><li class="todo">Companion = AI only</li></ul>
+      </div></div></div>
+
+    <div class="step s2"><div class="dot">2</div><div class="card">
+      <img src="../images/journey/02-now-host.jpg">
+      <div class="body"><div class="tag">Where we are · v0.3</div><h2>Your friend <i>is</i> Ellie.</h2>
+        <ul>
+          <li class="ok">Mod injected, dev menu, virtual pad</li>
+          <li class="ok">Player &amp; companion tracked in memory</li>
+          <li class="ok">UDP peer link + co-op HUD + health</li>
+          <li class="ok">Friend respawned as playable Ellie</li>
+          <li class="ok">Ellie walks/runs to the remote player</li>
+          <li class="ok">Installer + fake-peer test harness</li>
+        </ul></div></div></div>
+
+    <div class="step s3"><div class="dot">3</div><div class="card roadmap">
+      <div class="body" style="padding-bottom:6px"><div class="tag">Next steps</div><h2>Make it feel native</h2></div>
+      <div class="grid">
+        <div class="bar"><div class="l"><span>Movement &amp; navigation</span><span>done</span></div><div class="t"><div class="f" style="width:100%;background:var(--green)"></div></div></div>
+        <div class="bar"><div class="l"><span>Network &amp; HUD</span><span>done</span></div><div class="t"><div class="f" style="width:100%;background:var(--green)"></div></div></div>
+        <div class="bar"><div class="l"><span>Crouch / aim / shoot sync</span><span>in research</span></div><div class="t"><div class="f" style="width:35%"></div></div></div>
+        <div class="bar"><div class="l"><span>Joel model on the partner's PC</span><span>blocked</span></div><div class="t"><div class="f" style="width:10%;background:var(--red)"></div></div></div>
+        <div class="bar"><div class="l"><span>Shared enemies &amp; deaths</span><span>planned</span></div><div class="t"><div class="f" style="width:3%"></div></div></div>
+        <div class="bar"><div class="l"><span>Tess, Bill, Henry chapters</span><span>planned</span></div><div class="t"><div class="f" style="width:3%"></div></div></div>
+        <div class="bar"><div class="l"><span>Auto-follow host's section</span><span>planned</span></div><div class="t"><div class="f" style="width:5%"></div></div></div>
+      </div></div></div>
+
+    <div class="step s4"><div class="dot">★</div><div class="card">
+      <img src="../images/journey/04-goal-pittsburgh.jpg">
+      <div class="body"><div class="tag">The goal</div><h2>The whole campaign, together.</h2>
+        <p>"There's the bridge — that's our way out." Two players, one shared world, from Boston to Salt Lake City.</p>
+        <ul><li class="goal">Every companion playable</li><li class="goal">One synced world (enemies, loot, deaths)</li><li class="goal">Drop-in from the main menu</li></ul>
+      </div></div></div>
+  </div>
+
+  <div class="foot"><span>github.com/alanaraujo-bit/<b>tlou-coop</b></span><span>Fan-made · not affiliated with Naughty Dog or Sony · MIT</span></div>
+</body></html>
+

@@ -7,7 +7,7 @@ using System.Runtime.InteropServices;
 public static class DpiC { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }
 "@
 [DpiC]::SetProcessDPIAware() | Out-Null
-$Out = [IO.Path]::GetFullPath((Join-Path (Get-Location) $Out))   # GDI+ needs an absolute path
+$Out = [IO.Path]::GetFullPath($Out, (Get-Location).Path)   # GDI+ needs an absolute path
 & (Join-Path $PSScriptRoot 'coopctl.ps1') 'devflags 3f2f 0' | Out-Null
 Start-Sleep -Milliseconds 250
 $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -28,5 +28,6 @@ else {
 }
 $g.Dispose(); $g2.Dispose(); $full.Dispose(); $small.Dispose()
 "saved $Out"
+
 
 

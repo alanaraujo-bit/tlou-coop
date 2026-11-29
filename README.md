@@ -4,78 +4,123 @@
 
 ### Campaign co-op for *The Last of Us Part I* on PC — one of you is Joel, the other is Ellie.
 
-[![Status](https://img.shields.io/badge/status-experimental%20v0.3-orange?style=for-the-badge)](#roadmap)
+[![Status](https://img.shields.io/badge/status-experimental%20v0.3-orange?style=for-the-badge)](#-3-next-steps)
 [![Game](https://img.shields.io/badge/TLOU%20Part%20I-v1.1.3%20(build%203817329)-2e7d32?style=for-the-badge)](#requirements)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=for-the-badge&logo=windows)](#requirements)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 
 **🇧🇷 [Leia em português](README.pt-BR.md)**
 
-<img src="docs/images/hero-host-view.jpg" alt="Joel in the alley while Ellie, driven by the second player, walks beside him" width="100%">
+<img src="docs/images/journey/02-now-host-annotated.jpg" alt="Joel in the alley while Ellie, driven by the second player over the network, walks beside him. Annotations point to the co-op HUD, the friend-controlled Ellie and the local player." width="100%">
 
-<sub>Joel's PC. The Ellie walking up the alley is the other player, steered over the network. Top-left: the co-op HUD.</sub>
+<sub>Real in-game capture, Ultra settings. The Ellie on the right is a second human player on another PC.</sub>
 
 </div>
 
 ---
 
-## What is this?
-
-*The Last of Us Part I* has no multiplayer campaign. **TLOU Co-op** is an open-source mod that turns the companion into a second human player:
-
-- Two PCs each run their own copy of the game, on the same chapter.
-- Player 1 (**host**) plays Joel. Player 2 (**companion**) plays Ellie — the mod switches them to the game's own playable-Ellie setup.
-- On each machine, the companion NPC becomes the other player: she walks, jogs and runs to where your friend actually is, using the game's own animation and navigation.
-- A small HUD tells you if you're connected, how your partner is doing, and warns you if you drifted into different sections.
-
-It's early and rough, but it already *feels* like playing together. The long-term goal is a co-op that is as close to native as reverse engineering allows — and it's a community project, so come help.
+*The Last of Us Part I* has never had a co-op campaign. This project is an open, community-driven attempt to add one — by reverse engineering the PC version and turning Ellie into a second human player.
 
 <div align="center">
-<img src="docs/images/ellie-follows.gif" alt="Ellie walking down the alley to where the remote player stands" width="70%">
-<br><sub>Ellie follows the remote player with her own walk/run animations (not a teleporting ghost).</sub>
+<img src="docs/images/journey/journey-timeline.png" alt="Project journey: where we started, where we are, next steps and the final goal" width="100%">
 </div>
 
-## Features
+## 🕯️ 1. Where we started
+
+<img src="docs/images/journey/01-before-solo.jpg" alt="The unmodified game: Joel and an AI-controlled Ellie" width="100%">
+
+The game is strictly single-player. Ellie is a scripted AI companion that only the game controls.
+
+When this started there was **nothing to build on**: no multiplayer code in the campaign (the engine's network layer exists, but no gameplay is ever replicated), no SDK or mod tools, game logic shipped as compiled scripts inside Oodle-compressed archives, and characters that the engine constantly moves around in memory. The first question wasn't *how* to do co-op — it was whether it was possible at all.
+
+## 🎮 2. Where we are — v0.3
+
+**Your friend plays as Ellie, on their own PC, in your game.**
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/journey/02-now-host.jpg" alt="Host view"><br><sub><b>Host (Joel).</b> Ellie is wherever your friend actually is.</sub></td>
+<td width="50%"><img src="docs/images/journey/03-now-companion.jpg" alt="Companion view"><br><sub><b>Companion (Ellie).</b> Your friend plays as Ellie; the character in front of them stands in for you.</sub></td>
+</tr>
+</table>
+
+<div align="center">
+<img src="docs/images/journey/ellie-follows.gif" alt="Ellie walking down the alley to where the remote player stands" width="80%">
+<br><sub>Ellie moving to the remote player's position with her own navigation and walk/run animations — not a teleporting ghost. (<a href="docs/images/journey/ellie-follows.mp4">MP4</a>)</sub>
+</div>
+
+What works today:
 
 | | |
 |---|---|
-| 🎮 **Two roles** | `host` plays Joel; `companion` is automatically respawned as playable Ellie (the game pauses for ~10 s while it switches). |
-| 🧍 **Natural puppet** | The companion NPC is steered with the game's own `npc-move-to`, so she paths, turns and changes gait like the real AI. Teleports only if she falls more than 8 m behind. |
-| 📡 **Lightweight netcode** | 96-byte UDP state packets at ~60 Hz: position, rotation, stance, current task and health. Packets from any IP other than your partner's are dropped. |
-| 🟢 **Co-op HUD** | Connected / waiting / *different section* / *partner down*, plus partner health. |
-| 🧰 **One-click install** | `INSTALAR.ps1` asks "Joel or Ellie?" and your friend's IP, then copies files and writes the config. |
-| 🧪 **Testable without a friend** | A fake peer (`tools/fakepeer.ps1`) replays recorded movement over real UDP, so the whole network path can be tested on one PC. |
+| 🎭 **Two roles** | `host` plays Joel. `companion` is automatically respawned as the game's own playable Ellie (the game pauses ~10 s while it switches). |
+| 🧍 **Natural puppet** | Ellie is steered with the game's own `npc-move-to`, so she paths, turns and changes gait like the real AI, matching your friend's speed. She teleports only if she falls more than 8 m behind. |
+| 📡 **Lightweight netcode** | 96-byte UDP packets at ~60 Hz: position, rotation, stance, current section and health. Packets from anyone but your partner are dropped. |
+| 🟢 **Co-op HUD** | Connection, partner health, and warnings when you're in different sections or your partner is down. |
+| 🧰 **Installer** | `INSTALAR.ps1` asks "Joel or Ellie?" and your friend's IP, then installs everything. |
+| 🧪 **Testable alone** | A fake peer replays recorded movement over real UDP, so the whole network path can be tested on one PC. |
 
-### The HUD
+**The HUD**
 
-| State | What it looks like |
+| | |
 |---|---|
 | Connected | ![connected](docs/images/hud-connected.png) |
+| Partner hurt | ![low health](docs/images/hud-low-health.png) |
 | Waiting for partner | ![waiting](docs/images/hud-waiting.png) |
 | Different section | ![different](docs/images/hud-different-task.png) |
 | Partner down | ![down](docs/images/hud-partner-down.png) |
 
-<table>
-<tr>
-<td width="50%"><img src="docs/images/host-ellie-puppet.jpg" alt="Host view"><br><sub><b>Host (Joel).</b> Ellie stands where the companion player is.</sub></td>
-<td width="50%"><img src="docs/images/companion-view.jpg" alt="Companion view"><br><sub><b>Companion (Ellie).</b> You play as Ellie; the NPC in front stands in for the host.</sub></td>
-</tr>
-</table>
+<details>
+<summary><b>How we got here (milestones)</b></summary>
+
+1. Read the game's archives (PSARC + Oodle) and found 4,800 compiled gameplay scripts.
+2. Found a dormant network layer in the executable — but no replicated gameplay. Co-op had to be written from scratch.
+3. Built on the community's debug-menu restoration to get an in-engine dev menu and chapter select.
+4. Drove the game with a virtual gamepad without stealing window focus, so everything can be tested automatically.
+5. Located the player, then Ellie — and solved the engine relocating characters in memory by tracking its process records.
+6. Peer link over UDP; Ellie copies a remote player.
+7. Turned Ellie's AI off for puppeting, then found a better way: the script native `npc-move-to`, which gives natural movement with the AI on.
+8. Made the second player *become* Ellie using the game's own playable-Ellie path — only stable while paused.
+9. HUD, health, installer, fake-peer end-to-end tests, Ultra-quality captures.
+
+The full technical story is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+</details>
+
+## 🧭 3. Next steps
+
+| Area | Status | What's left |
+|---|---|---|
+| Movement & navigation | ✅ Done | — |
+| Network, HUD, health | ✅ Done | Real two-PC test sessions |
+| **Crouch / aim / shoot** | 🟡 Researching | The stance flag already travels over the network; the NPC doesn't obey it yet. Leads in the architecture doc. |
+| Joel's model on the companion PC | 🔴 Blocked | The female companion can't take Joel's model; needs a male companion archetype spawned in the level. |
+| Shared enemies, deaths, checkpoints | ⚪ Planned | One authoritative world instead of two parallel ones. |
+| Chapters with Tess, Bill, Henry… | ⚪ Planned | Generalise companion tracking beyond Ellie. |
+| Follow the host's section automatically | ⚪ Planned | Today the HUD warns; the jump is manual. |
+
+Want to take one? See **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+
+## 🌉 4. The goal
+
+<img src="docs/images/journey/04-goal-pittsburgh.jpg" alt="Joel overlooking Pittsburgh and the bridge: 'There's the bridge — that's our way out.'" width="100%">
+
+> *"There's the bridge — that's our way out."*
+
+The whole campaign, start to finish, with a friend. Every companion playable, one shared world — enemies, loot, deaths — and a co-op that feels like it shipped with the game. From Boston to Salt Lake City, together.
+
+---
 
 ## Requirements
 
-- A legitimate PC copy of **The Last of Us Part I**, version **1.1.3 (build 3817329)** on **both** PCs. Memory offsets are build-specific.
+- A legitimate PC copy of **The Last of Us Part I**, version **1.1.3 (build 3817329)** on **both** PCs.
 - Windows 10/11 x64.
-- A way to reach each other over UDP: same LAN, or a gaming VPN such as **Tailscale**, **ZeroTier** or **Radmin VPN** (easiest — no port forwarding).
+- A UDP connection between you: same LAN, or a gaming VPN (**Tailscale**, **ZeroTier**, **Radmin VPN** — easiest, no port forwarding).
 
 ## Install
 
 1. Download the latest **`TLOU-Coop-*.zip`** from [Releases](../../releases).
-2. Close the game. Unzip anywhere.
-3. Right-click **`INSTALAR.ps1` → Run with PowerShell**, then answer:
-   - Joel (1) or Ellie (2)?
-   - your friend's IP (LAN or VPN address)
-   - UDP port (default `47601`, must match on both sides)
+2. Close the game and unzip.
+3. Right-click **`INSTALAR.ps1` → Run with PowerShell** and answer: Joel (1) or Ellie (2), your friend's IP, and the UDP port (default `47601`, same on both PCs).
 4. Allow the game through Windows Firewall on private networks if asked.
 
 <details>
@@ -96,45 +141,31 @@ To uninstall, delete those files (plus `T1X.Coop.log` and any `coop-*.track`).
 
 ## Play
 
-1. Both players start the game. At the title screen open the developer menu with **Back + L3** (or **Ctrl + ~**).
-2. **Tasks → Play Task** and both pick the **same chapter and task**.
-3. Wait for the HUD to turn green. On the companion PC, let the game pause and switch you to Ellie — don't touch the controller for those ~10 seconds.
+1. Both start the game. At the title screen open the developer menu with **Back + L3** (or **Ctrl + ~**).
+2. **Tasks → Play Task**, and both pick the **same chapter and task**.
+3. Wait for the HUD to turn green. On the companion PC, let the game pause and switch to Ellie — don't touch the controller for ~10 seconds.
 
 ## How it works
 
 ```mermaid
 flowchart LR
   subgraph A[PC 1 · host · Joel]
-    PA[Player locator<br/>pos · rot · stance · health] --> NA[UDP sender]
+    PA[Player state<br/>pos · rot · stance · health] --> NA[UDP sender]
     RA[UDP receiver] --> CA[Companion NPC<br/>npc-move-to]
   end
   subgraph B[PC 2 · companion · Ellie]
-    PB[Player locator] --> NB[UDP sender]
+    PB[Player state] --> NB[UDP sender]
     RB[UDP receiver] --> CB[Companion NPC<br/>npc-move-to]
   end
   NA -- "StatePacket v4 (96 B, ~60 Hz)" --> RB
   NB -- "StatePacket v4" --> RA
 ```
 
-The mod is a single ASI plugin (`T1X.Coop.asi`) loaded by [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader). It enables the game's leftover developer menu, finds the player and the companion in memory, and calls the game's own script natives (`spawn-player`, `npc-move-to`, `get-player-health`, …) on the game thread. Everything is documented in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — offsets, how characters are tracked even though the engine relocates them, the control protocol, and the reverse-engineering tooling.
-
-## Roadmap
-
-- [x] Inject, enable dev menu, drive the game with a virtual pad (no focus stealing)
-- [x] Find and track the player and the companion across relocations and level loads
-- [x] Peer link with trust-boundary checks; HUD; health
-- [x] Companion player respawned as playable Ellie
-- [x] Natural companion movement via `npc-move-to`
-- [x] Installer, fake-peer end-to-end test
-- [ ] **Companion crouch / aim / shoot sync** — the stance flag is already on the wire; making the NPC obey is the open problem
-- [ ] Joel's model for the puppet on the companion PC (needs a male buddy archetype)
-- [ ] Shared world state: enemies, deaths/checkpoints, pickups
-- [ ] Chapters where the companion isn't Ellie (Tess, Bill, Henry…)
-- [ ] Auto-follow the host's section
+A single ASI plugin (`T1X.Coop.asi`), loaded by [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader), restores the developer menu, tracks the player and the companion in memory, and calls the game's own script natives (`spawn-player`, `npc-move-to`, `get-player-health`, …) on the game thread. Offsets, protocols and tooling: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ## Building from source
 
-Requirements: Visual Studio 2022 Build Tools (MSVC x64), LLVM/clang-cl, CMake, Ninja.
+Requires Visual Studio 2022 Build Tools (MSVC x64), LLVM/clang-cl, CMake and Ninja.
 
 ```powershell
 git clone --recursive https://github.com/alanaraujo-bit/tlou-coop.git
@@ -144,27 +175,20 @@ $env:UAL_DLL = "C:\path\to\Ultimate-ASI-Loader\dinput8.dll"
 .\tools\package.ps1         # -> dist\TLOU-Coop-*.zip
 ```
 
-Dev loop (clone the repo inside the game folder, or set `$env:TLOU_DIR`):
-
-```powershell
-.\tools\restart-game.ps1                    # copy the ASI, restart the game
-.\tools\play-task.ps1 -Chapter 3 -Task 8    # jump to a chapter via the dev menu
-.\tools\coopctl.ps1 "ellie find"            # talk to the mod (UDP 127.0.0.1:47600)
-.\tools\fakepeer.ps1 -Track ..\coop-x.track -Loop   # pretend to be the other PC
-```
+Dev loop (clone inside the game folder, or set `$env:TLOU_DIR`): see **[tools/README.md](tools/README.md)**.
 
 ## Contributing
 
-Reverse engineers, C++ devs, testers with a friend and two copies of the game — all welcome. Start with **[CONTRIBUTING.md](CONTRIBUTING.md)**; the open problems are listed in the roadmap above and in the issues.
+Reverse engineers, C++ developers, and anyone with a friend and two copies of the game — all welcome. Start with **[CONTRIBUTING.md](CONTRIBUTING.md)**.
 
 ## Credits
 
-- **[illusion0001/Windows-Game-Patches](https://github.com/illusion0001/Windows-Game-Patches)** — `T1X.DebugFeatures`, the debug-menu restoration this mod is built on (MIT). Extended debug menu by infogram.
+- **[illusion0001/Windows-Game-Patches](https://github.com/illusion0001/Windows-Game-Patches)** — `T1X.DebugFeatures`, the debug-menu restoration this mod builds on (MIT). Extended debug menu by infogram.
 - **[ThirteenAG/Ultimate-ASI-Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader)** — plugin loader (MIT).
 - [inipp](https://github.com/mcmtroffaes/inipp), [Ghidra](https://github.com/NationalSecurityAgency/ghidra), [Capstone](https://www.capstone-engine.org/).
 
 ## Disclaimer
 
-Fan-made, non-commercial, and **not affiliated with or endorsed by Naughty Dog, Sony Interactive Entertainment or PlayStation**. *The Last of Us* is a trademark of Sony Interactive Entertainment. This repository contains no game code or assets; you need your own legitimate copy of the game. Mods can break saves or crash the game — back up your saves and use at your own risk.
+Fan-made and non-commercial. **Not affiliated with or endorsed by Naughty Dog, Sony Interactive Entertainment or PlayStation.** *The Last of Us* is a trademark of Sony Interactive Entertainment; screenshots are of the game running with this mod and are used to document the project. This repository contains no game code or assets — you need your own legitimate copy. Mods can break saves or crash the game: back up your saves and use at your own risk.
 
-<div align="center"><sub>Made with too many crash dumps and a lot of love for this game. ❤️</sub></div>
+<div align="center"><sub>Built with a lot of crash dumps and a lot of love for this game. ❤️</sub></div>
