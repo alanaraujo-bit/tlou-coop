@@ -1815,7 +1815,8 @@ namespace Coop
             if (s_remotePadAt && GetTickCount64() - s_remotePadAt < 250)
             {
                 memcpy(s_p2Pad, s_remotePad.pad, sizeof(s_p2Pad));
-                RotateLeftStick(s_p2Pad, s_remotePad.camYaw - s_localCamYaw);
+                // stick = R(yaw) * world (calibrated by the steering test), so remote -> local is R(local - remote)
+                RotateLeftStick(s_p2Pad, s_localCamYaw - s_remotePad.camYaw);
                 s_p2PadLive = true;
             }
             else { memset(s_p2Pad, 0, sizeof(s_p2Pad)); s_p2PadLive = true; }   // partner gone: the second Joel stands still
