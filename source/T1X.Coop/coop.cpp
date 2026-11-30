@@ -1769,6 +1769,8 @@ namespace Coop
     static float s_localCamYaw = 0;                      // radians, sampled on the game thread
     static std::atomic<uint64_t> s_padPktSent{0}, s_p2Snaps{0};
     static std::atomic<bool> s_autoJoel2Done{false};
+    constexpr float kSteerDeadzoneM = 0.75f, kSteerFullM = 2.0f;   // start correcting past 0.75 m, full stick at +2 m
+    static float s_steerSign[2] = { -1.0f, -1.0f };                 // stick axis signs, calibrated in bills alley (joel2 steer sx sy)
 
     static bool SampleCameraYaw()
     {
@@ -1818,22 +1820,28 @@ namespace Coop
             }
             else { memset(s_p2Pad, 0, sizeof(s_p2Pad)); s_p2PadLive = true; }   // partner gone: the second Joel stands still
         }
-        // Drift correction against the partner's real position.
-        static ULONGLONG lastSnap = 0;
+        // Drift correction by steering: teleporting a Player without a process record crashes, so when the second
+        // Joel is off the partner's real position the left stick is biased toward it (in the local camera frame).
         StatePacket r; ULONGLONG at;
         { std::lock_guard<std::mutex> g(s_remoteLock); r = s_remote; at = s_remoteAt; }
         uint64_t p2 = SecondPlayer();
         float cur[3];
-        ULONGLONG now = GetTickCount64();
-        if (!p2 || !at || now - at > 500 || now - lastSnap < 1000 || !SafeRead(p2 + kPosOffset, cur, sizeof(cur))) return;
-        float dx = r.pos[0] - cur[0], dy = r.pos[1] - cur[1], dz = r.pos[2] - cur[2];
-        if (dx * dx + dy * dy + dz * dz < 2.0f * 2.0f) return;
-        SIZE_T w;
-        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(p2 + kPosOffset), r.pos, sizeof(r.pos), &w);
-        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(p2 + kRotOffset), r.rot, sizeof(r.rot), &w);
-        lastSnap = now; s_p2Snaps++;
+        if (!p2 || !at || GetTickCount64() - at > 500 || !SafeRead(p2 + kPosOffset, cur, sizeof(cur))) return;
+        float wx = r.pos[0] - cur[0], wz = r.pos[2] - cur[2], d = sqrtf(wx * wx + wz * wz);
+        if (d < kSteerDeadzoneM) return;
+        float k = fminf(1.0f, (d - kSteerDeadzoneM) / kSteerFullM) / d;   // 0..1 stick strength along the unit direction
+        wx *= k; wz *= k;
+        float s = sinf(s_localCamYaw), c = cosf(s_localCamYaw);
+        float sx = wx * c - wz * s, sy = wx * s + wz * c;   // world -> stick (forward = camera yaw)
+        std::lock_guard<std::mutex> g(s_remotePadLock);
+        for (int off : { 0x0, 0x10 })
+        {
+            float* v = (float*)(s_p2Pad + off);
+            v[0] = fmaxf(-1.0f, fminf(1.0f, v[0] + sx * s_steerSign[0]));
+            v[1] = fmaxf(-1.0f, fminf(1.0f, v[1] + sy * s_steerSign[1]));
+        }
+        s_p2Snaps++;
     }
-
     // SecondPlayer = joel: once per level, after the player has existed for 8 s, spawn the second Joel and split input.
     static void AutoJoel2Tick()
     {
@@ -2262,9 +2270,10 @@ namespace Coop
             // joel2 [on|off]: two-Joels mode (second Joel driven by the partner's pad over the network)
             if (strstr(cmd, " on")) { s_twoJoels = true; s_splitInput = true; }
             if (strstr(cmd, " off")) s_twoJoels = false;
+            if (const char* st = strstr(cmd, " steer ")) sscanf_s(st + 7, "%f %f", &s_steerSign[0], &s_steerSign[1]);
             ULONGLONG age; { std::lock_guard<std::mutex> g(s_remotePadLock); age = s_remotePadAt ? GetTickCount64() - s_remotePadAt : 0; }
-            sprintf_s(reply, replyLen, "joel2 on=%d camYaw=%.2f padSent=%llu padRecv=%llu padAge=%llums snaps=%llu p2=%llx id=%u", (int)s_twoJoels.load(), s_localCamYaw,
-                (unsigned long long)s_padPktSent.load(), (unsigned long long)s_padPktRecv.load(), age, (unsigned long long)s_p2Snaps.load(), (unsigned long long)SecondPlayer(), s_p2Id.load());
+            sprintf_s(reply, replyLen, "joel2 on=%d camYaw=%.2f padSent=%llu padRecv=%llu padAge=%llums steers=%llu p2=%llx id=%u steer=%.0f,%.0f", (int)s_twoJoels.load(), s_localCamYaw,
+                (unsigned long long)s_padPktSent.load(), (unsigned long long)s_padPktRecv.load(), age, (unsigned long long)s_p2Snaps.load(), (unsigned long long)SecondPlayer(), s_p2Id.load(), s_steerSign[0], s_steerSign[1]);
             return;
         }
         if (strncmp(cmd, "split", 5) == 0)
