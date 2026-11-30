@@ -984,7 +984,7 @@ namespace Coop
 #pragma pack(pop)
     constexpr uint16_t kKindPad = 4;
     constexpr size_t kPadButtonsOffset = 0x528;    // button bitmask: L1 0x100, L2 0x200, R1 0x1000, R2 0x2000
-    constexpr uint64_t kPadAimFireBits = 0x200 | 0x2000;
+    constexpr uint64_t kPadAimFireBits = 0x2000;   // R2 (fire) only: aiming works since GunMove::UpdateCamera is skipped for him
     static std::atomic<bool> s_stripAim{true};
     constexpr uint64_t kActivePadRva = 0x81e6f10;   // processed state of the active input device (pad or keyboard)
     static std::mutex s_remotePadLock;
@@ -1333,9 +1333,11 @@ namespace Coop
     static std::atomic<uint64_t> s_secondPlayer{0};    // the player object left behind by that respawn
     static std::atomic<uint32_t> s_p2Id{0};            // its process id (+0x98): survives relocation
     static std::atomic<uint32_t> s_p1Id{0};            // player-1 spawn: id of the local (original) Player
+    static std::atomic<bool> s_autoJoel2Done{false};    // SecondPlayer = joel: spawned for this level
     // Experiment, off: patches TrySpawnPlayerAtContinue's edx to 1, but that path needs a DC::Continue (not a locator) and the
     // research guess that edx is the player index did not hold (param_8 indexes the per-character checkpoint slot).
     static std::atomic<bool> s_spawnAsPlayer1{false};
+
 
     static void RunPendingNatives()
     {
@@ -1472,6 +1474,109 @@ namespace Coop
         uint64_t p = s_p2Live;
         return (p && GetTickCount64() - s_p2SeenAt < 500) ? p : 0;
     }
+    // Removes the second Joel with the engine's process kill (rva 0x1ef1830, what spawn-player uses on the old player).
+    // He survives checkpoint restarts and task jumps at his old position, so he is removed before any reload and the
+    // auto-spawn recreates him next to the player afterwards. Game thread only.
+    static bool KillSecondJoel()
+    {
+        uint64_t p2 = SecondPlayer(), vt = 0, lo = (uint64_t)GetModuleHandleW(nullptr);
+        if (!p2 || !SafeRead(p2, &vt, 8) || vt != lo + kPlayerVtRva || p2 == PlayerPtrAddr) return false;
+        ((void (*)(uint64_t))(lo + 0x1ef1830))(p2);
+        s_p2Live = 0; s_p2Id = 0; s_p1Id = 0; s_autoJoel2Done = false;
+        return true;
+    }
+
+    // ---- Second Joel as player index 1 (Player+0x5d18) ----
+    // Both Joels spawn with player index 0, so the second one's aim/zoom camera requests and aim ray use player 0's camera
+    // manager and view (static analysis: GunMove::UpdateCamera rva 0x18d67fc -> CameraManager::RequestCamera rva 0x5fc2a0 on
+    // CameraManager::GetGlobal(Player+0x5d18), rva 0x5f7490). With index 1 his requests go to manager 1, which exists but is not
+    // set up for a second view, so every request on manager 1 is dropped by a byte-code stub at RequestCamera's entry:
+    //   rcx == CM[1] -> return 0, else jmp to the original (stack arguments untouched).
+    constexpr uint64_t kRequestCameraRva = 0x5fc2a0, kCameraGetGlobalRva = 0x5f7490;
+    static uint64_t s_cm1 = 0;                      // CameraManager::GetGlobal(1), refreshed on the game thread
+    static std::atomic<int> s_p2PlayerIndex{0};     // 0 = leave the engine's value; 1 = force Player+0x5d18 = 1 on the second Joel
+    static uint64_t s_cm1Drops = 0;                 // incremented by the stub
+    static bool InstallCameraRequestFilter()
+    {
+        uint8_t* fn = (uint8_t*)GetModuleHandleW(nullptr) + kRequestCameraRva;
+        static const uint8_t expect[15] = { 0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18 };
+        if (memcmp(fn, expect, 15) != 0) return false;
+        uintptr_t tramp = Memory::CreatePrologueHook((uintptr_t)fn, 14);
+        uint8_t* s = (uint8_t*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!tramp || !s) return false;
+        uint64_t slot = (uint64_t)&s_cm1, cnt = (uint64_t)&s_cm1Drops;
+        size_t o = 0;
+        s[o++] = 0x48; s[o++] = 0xB8; memcpy(s + o, &slot, 8); o += 8;   // mov rax, &s_cm1
+        s[o++] = 0x48; s[o++] = 0x8B; s[o++] = 0x00;                     // mov rax, [rax]
+        s[o++] = 0x48; s[o++] = 0x85; s[o++] = 0xC0;                     // test rax, rax
+        s[o++] = 0x74; s[o++] = 0x16;                                     // je original (+22)
+        s[o++] = 0x48; s[o++] = 0x39; s[o++] = 0xC1;                     // cmp rcx, rax
+        s[o++] = 0x75; s[o++] = 0x11;                                     // jne original (+17)
+        s[o++] = 0x48; s[o++] = 0xB8; memcpy(s + o, &cnt, 8); o += 8;    // mov rax, &s_cm1Drops
+        s[o++] = 0xF0; s[o++] = 0x48; s[o++] = 0xFF; s[o++] = 0x00;       // lock inc qword [rax]
+        s[o++] = 0x31; s[o++] = 0xC0;                                     // xor eax, eax
+        s[o++] = 0xC3;                                                    // ret
+        s[o++] = 0xFF; s[o++] = 0x25; memset(s + o, 0, 4); o += 4; memcpy(s + o, &tramp, 8); o += 8;   // original: jmp [rip]
+        Memory::DetourFunction64(fn, s, 15);
+        return true;
+    }
+    // Player::GunMove::UpdateCamera(state) (rva 0x18d67fc, player = *(state+8)) requests the aim/zoom camera on the player's camera
+    // manager; for the second Joel (index 0 like the local one) that zooms the local camera. Skipped for him.
+    constexpr uint64_t kGunMoveCameraRva = 0x18d67fc;
+    static uintptr_t s_gunCamTramp = 0;
+    static std::atomic<uint64_t> s_gunCamSkips{0};
+    static std::atomic<bool> s_skipP2GunCamera{true};
+    static uint64_t GunMoveCameraHook(uint64_t state, uint64_t b, uint64_t c, uint64_t d)
+    {
+        uint64_t player = 0; uint32_t id = 0;
+        if (s_skipP2GunCamera && s_splitInput && s_p2Id && state && SafeRead(state + 8, &player, 8) && player && SafeRead(player + 0x98, &id, 4) && id == s_p2Id)
+        { s_gunCamSkips++; return 0; }
+        return ((Fn4)s_gunCamTramp)(state, b, c, d);
+    }
+    static bool InstallGunMoveCameraHook()
+    {
+        uintptr_t addr = (uintptr_t)GetModuleHandleW(nullptr) + kGunMoveCameraRva;
+        static const uint8_t expect[15] = { 0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20 };
+        if (memcmp((void*)addr, expect, 15) != 0) return false;
+        s_gunCamTramp = Memory::CreatePrologueHook(addr, 14);
+        if (!s_gunCamTramp) return false;
+        Memory::DetourFunction64((void*)addr, (void*)GunMoveCameraHook, 15);
+        return true;
+    }
+
+    // Game thread: refresh CM[1] and apply the second Joel's player index.
+    static void PlayerIndexTick(uint64_t p2)
+    {
+        if (!s_cm1) s_cm1 = ((uint64_t (*)(int))((uintptr_t)GetModuleHandleW(nullptr) + kCameraGetGlobalRva))(1);
+        int want = s_p2PlayerIndex;
+        int32_t cur = 0;
+        if (want && p2 && SafeRead(p2 + 0x5d18, &cur, 4) && cur != want) { SIZE_T w; WriteProcessMemory(GetCurrentProcess(), (LPVOID)(p2 + 0x5d18), &want, 4, &w); }
+    }
+
+    // Safe point: ProcessMgr::CompactProcessMemory (rva 0x1f4fa84) runs when no process is updating (Twelve-Weeks uses it for
+    // spawn/kill). Killing the second Joel from Tick() crashed in the process-tree update, so the kill is queued here.
+    constexpr uint64_t kCompactRva = 0x1f4fa84;
+    static uintptr_t s_compactTramp = 0;
+    static std::atomic<bool> s_killP2Pending{false};
+    static std::atomic<uint64_t> s_safePoints{0}, s_p2Kills{0};
+    static uint64_t CompactHook(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+    {
+        s_safePoints++;
+        if (s_killP2Pending.exchange(false) && KillSecondJoel()) s_p2Kills++;
+        return ((Fn4)s_compactTramp)(a, b, c, d);
+    }
+    static bool InstallSafePointHook()
+    {
+        uintptr_t addr = (uintptr_t)GetModuleHandleW(nullptr) + kCompactRva;
+        static const uint8_t expect[5] = { 0x4c, 0x8b, 0xdc, 0x49, 0x89 };   // mov r11,rsp; mov [r11+..],rbx
+        if (memcmp((void*)addr, expect, 5) != 0) return false;
+        size_t len = Memory::GetInstructionSize(addr, 14);
+        s_compactTramp = len ? Memory::CreatePrologueHook(addr, 14) : 0;
+        if (!s_compactTramp) return false;
+        Memory::DetourFunction64((void*)addr, (void*)CompactHook, (DWORD)len);
+        return true;
+    }
+
     // The second Joel never dies locally: his real health lives on the partner's PC, and a Player dying here would run the
     // local death/restart flow. Health component at Player+0x708: vfunc 0xb8 GetHealth, 0x58 SetHealth. Game thread only.
     static int32_t s_p2MaxHealth = 0;
@@ -1489,6 +1594,7 @@ namespace Coop
     {
         if (!s_splitInput) return;
         KeepSecondJoelAlive();
+        PlayerIndexTick(SecondPlayer());
         uint64_t J = 0;
         if (SafeRead((uint64_t)GetModuleHandleW(nullptr) + kJoypadGlobalRva, &J, 8) && J) s_p2Joypad = J + 0x540 + kP2JoypadIdx * 0x2430ull;
     }
@@ -1822,7 +1928,6 @@ namespace Coop
     // camera frame into the local camera frame, and snaps the second Joel to the sender's real position when they drift.
     static float s_localCamYaw = 0;                      // radians, sampled on the game thread
     static std::atomic<uint64_t> s_padPktSent{0}, s_p2Snaps{0};
-    static std::atomic<bool> s_autoJoel2Done{false};
     constexpr float kSteerDeadzoneM = 0.75f, kSteerFullM = 2.0f;   // start correcting past 0.75 m, full stick at +2 m
     static float s_steerSign[2] = { -1.0f, -1.0f };                 // stick axis signs, calibrated in bills alley (joel2 steer sx sy)
 
@@ -1869,8 +1974,8 @@ namespace Coop
             if (s_remotePadAt && GetTickCount64() - s_remotePadAt < 250)
             {
                 memcpy(s_p2Pad, s_remotePad.pad, sizeof(s_p2Pad));
-                // shortcut: no aim/fire on the second Joel yet (his aim drags him and zooms the local camera); the partner's
-                // shots already count through the shared world. Clear L2/R2 (Pad+0x528 bits 0x200/0x2000) until aim is solved.
+                // shortcut: the second Joel aims but does not fire yet: his aim ray still comes from the local camera and his shots
+                // would double the partner's reported damage. R2 (Pad+0x528 bit 0x2000) is cleared until the aim ray uses the remote camera.
                 if (s_stripAim) *(uint64_t*)(s_p2Pad + kPadButtonsOffset) &= ~kPadAimFireBits;
                 // stick = R(yaw) * world (calibrated by the steering test), so remote -> local is R(local - remote)
                 RotateLeftStick(s_p2Pad, s_localCamYaw - s_remotePad.camYaw);
@@ -2338,11 +2443,28 @@ namespace Coop
             sprintf_s(reply, replyLen, "p2 health=%d max=%d", ((int32_t (*)(uint64_t))getFn)(comp), s_p2MaxHealth);
             return;
         }
+        if (strncmp(cmd, "p2idx", 5) == 0)
+        {
+            // p2idx [n]: player index field (Player+0x5d18, copied from the spawn record +0x9b4) of both Joels; n sets the second's
+            uint64_t p2 = SecondPlayer(); int32_t i1 = -1, i2 = -1, n = -1;
+            if (sscanf_s(cmd + 5, "%d", &n) == 1 && n >= 0 && n < 2) s_p2PlayerIndex = n;   // applied every frame by PlayerIndexTick
+            if (PlayerPtrAddr) SafeRead(PlayerPtrAddr + 0x5d18, &i1, 4);
+            if (p2) SafeRead(p2 + 0x5d18, &i2, 4);
+            sprintf_s(reply, replyLen, "p1=%llx idx=%d | p2=%llx idx=%d | want=%d cm1=%llx cm1Drops=%llu gunCamSkips=%llu", (unsigned long long)PlayerPtrAddr, i1, (unsigned long long)p2, i2, s_p2PlayerIndex.load(), (unsigned long long)s_cm1, (unsigned long long)s_cm1Drops, (unsigned long long)s_gunCamSkips.load());
+            return;
+        }
+        if (strncmp(cmd, "p2kill", 6) == 0)
+        {
+            if (!RunOnGameThread(cmd, reply, replyLen)) strcpy_s(reply, replyLen, "err game thread");
+            return;
+        }
+        if (strncmp(cmd, "gt:p2kill", 9) == 0) { s_killP2Pending = true; sprintf_s(reply, replyLen, "kill queued for the safe point (safePoints=%llu kills=%llu)", (unsigned long long)s_safePoints.load(), (unsigned long long)s_p2Kills.load()); return; }
         if (strncmp(cmd, "joel2", 5) == 0)
         {
             // joel2 [on|off]: two-Joels mode (second Joel driven by the partner's pad over the network)
             if (strstr(cmd, " on")) { s_twoJoels = true; s_splitInput = true; }
             if (strstr(cmd, " off")) s_twoJoels = false;
+            if (strstr(cmd, " aim on")) s_stripAim = false; else if (strstr(cmd, " aim off")) s_stripAim = true;
             if (const char* st = strstr(cmd, " steer ")) sscanf_s(st + 7, "%f %f", &s_steerSign[0], &s_steerSign[1]);
             ULONGLONG age; { std::lock_guard<std::mutex> g(s_remotePadLock); age = s_remotePadAt ? GetTickCount64() - s_remotePadAt : 0; }
             sprintf_s(reply, replyLen, "joel2 on=%d camYaw=%.2f padSent=%llu padRecv=%llu padAge=%llums steers=%llu p2=%llx id=%u steer=%.0f,%.0f", (int)s_twoJoels.load(), s_localCamYaw,
@@ -2872,6 +2994,9 @@ namespace Coop
         LOG(L"Coop: split-input hooks %s\n", InstallSplitInputHooks() ? L"ok" : L"FAILED");
         LOG(L"Coop: second-camera hook %s\n", InstallSecondCameraHooks() ? L"ok" : L"FAILED");
         LOG(L"Coop: player anim-slot wrappers %s\n", PatchPlayerAnimSlots() ? L"ok" : L"FAILED");
+        LOG(L"Coop: safe-point hook %s\n", InstallSafePointHook() ? L"ok" : L"FAILED");
+        LOG(L"Coop: camera-request filter %s\n", InstallCameraRequestFilter() ? L"ok" : L"FAILED");
+        LOG(L"Coop: gun-move camera hook %s\n", InstallGunMoveCameraHook() ? L"ok" : L"FAILED");
         s_roleCompanion = s_autoBecome;
         s_enemySync = GetPrivateProfileIntW(L"Coop", L"EnemySync", 1, ini) != 0;
         s_sharedDeath = GetPrivateProfileIntW(L"Coop", L"SharedDeath", 1, ini) != 0;
