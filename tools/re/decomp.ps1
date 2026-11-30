@@ -3,7 +3,10 @@ param([Parameter(Mandatory)][string[]]$Targets, [int]$MaxLines = 200)
 # Env: GHIDRA_DIR (Ghidra install), GHIDRA_PROJ (project folder holding project 'tlou' with tlou-i.exe), JAVA_HOME (JDK 25+).
 $gh = if ($env:GHIDRA_DIR) { $env:GHIDRA_DIR } else { 'C:\Tools\ghidra_12.2_PUBLIC' }
 $proj = if ($env:GHIDRA_PROJ) { $env:GHIDRA_PROJ } else { 'C:\Tools\ghidra-proj' }
-$scripts = Join-Path $PSScriptRoot 'ghidra'
+# analyzeHeadless.bat breaks on spaces in -scriptPath (the game folder has them): use a copy in the project folder.
+$scripts = Join-Path $proj 'scripts'
+New-Item -ItemType Directory -Force $scripts | Out-Null
+Copy-Item (Join-Path $PSScriptRoot 'ghidra\*.java') $scripts -Force
 $q = Join-Path $proj 'q-decomp.txt'
 Set-Content $q $Targets
 New-Item -ItemType File -Force (Join-Path $proj 'empty.txt') | Out-Null

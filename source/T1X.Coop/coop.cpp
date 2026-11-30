@@ -643,27 +643,62 @@ namespace Coop
         s_moveCmds++;
     }
 
-    // Companion stance: Ellie demeanor 0 = standing, 1 = crouched (verified: it sets the same crouch
-    // motion-set SID the player uses). Sent on change and re-asserted every 2 s.
-    static int s_appliedCrouch = -1; static ULONGLONG s_crouchAt = 0;
-    // shortcut: demeanor 1 is not a verified crouch (it can send her to a script post); off until the real crouch path is found.
-    static std::atomic<bool> s_syncCrouch{false};
-    static std::atomic<uint64_t> s_demeanorCmds{0};
-    static void SyncCompanionStance(bool crouched)
+    // Companion demeanor controller: npc+0x1d18 -> [+8] -> [0]. Its vfunc 0x218 is SetDemeanor(idx), which
+    // stores the index at +0x78 unless the byte at +0x8e is set. The NPC audio code treats demeanor 3 as crouched.
+    static uint64_t CompanionDemeanorCtl(uint64_t e)
     {
-        if (!s_syncCrouch) return;
-        ULONGLONG now = GetTickCount64();
-        if (s_appliedCrouch == (int)crouched && now - s_crouchAt < 2000) return;
-        static uintptr_t fn = 0;
-        if (!fn)
-        {
-            uintptr_t entry = ScriptManager_LookupClass ? ScriptManager_LookupClass(SID("npc-set-demeanor"), 0) : 0;
-            if (!entry || !SafeRead(entry + 8, &fn, 8)) { fn = 0; return; }
-        }
-        uint64_t argv[3] = { SID("ellie"), crouched ? 1ull : 0ull, 1 };   // npc, demeanor index, force
-        uint64_t ret = 0;
-        ((void (*)(uint64_t*, uint32_t, uint64_t*))fn)(&ret, 3, argv);
-        s_appliedCrouch = crouched; s_crouchAt = now; s_demeanorCmds++;
+        uint64_t p = 0, q = 0, o = 0;
+        if (!e || !SafeRead(e + 0x1d18, &p, 8) || !SafeRead(p + 8, &q, 8) || !SafeRead(q, &o, 8) || (o & 7)) return 0;
+        uint64_t vt = 0, lo = (uint64_t)GetModuleHandleW(nullptr);
+        // shortcut: only the controller class seen on Ellie (build 3817329); widen when other buddies need it.
+        if (!SafeRead(o, &vt, 8) || vt != lo + 0x30b1f30) return 0;
+        return o;
+    }
+    // Hook on SetDemeanor: the buddy AI re-requests its own demeanor every frame, so an override has to
+    // replace the index inside the setter (only for the companion's controller).
+    constexpr uint64_t kSetDemeanorRva = 0x150cbb4;
+    static uintptr_t s_setDemeanorTramp = 0;
+    static std::atomic<int> s_demeanorOverride{-1};    // -1 off, else forced index for the companion
+    static std::atomic<uint64_t> s_companionCtl{0};     // refreshed by Tick()
+    static std::atomic<uint64_t> s_demeanorRewrites{0};
+    static uint64_t SetDemeanorHook(uint64_t self, uint64_t idx, uint64_t c, uint64_t d)
+    {
+        int o = s_demeanorOverride;
+        if (o >= 0 && self && self == s_companionCtl) { if ((int)idx != o) s_demeanorRewrites++; idx = (uint64_t)o; }
+        return ((Fn4)s_setDemeanorTramp)(self, idx, c, d);
+    }
+    static bool InstallSetDemeanorHook()
+    {
+        uintptr_t addr = (uintptr_t)GetModuleHandleW(nullptr) + kSetDemeanorRva;
+        size_t len = Memory::GetInstructionSize(addr, 14);
+        s_setDemeanorTramp = len ? Memory::CreatePrologueHook(addr, 14) : 0;
+        if (!s_setDemeanorTramp) return false;
+        Memory::DetourFunction64((void*)addr, (void*)SetDemeanorHook, (DWORD)len);
+        return true;
+    }
+
+    // Game thread only.
+    static void SetCompanionDemeanor(uint64_t ctl, int idx)
+    {
+        uint64_t vt = 0, fn = 0;
+        if (!SafeRead(ctl, &vt, 8) || !SafeRead(vt + 0x218, &fn, 8) || !fn) return;
+        ((void (*)(uint64_t, uint64_t))fn)(ctl, (uint64_t)idx);
+    }
+
+    // Companion stance: demeanor 3 is the crouched demeanor (verified on screen, build 3817329). While the
+    // remote player crouches the SetDemeanor hook pins it; otherwise the AI picks its own demeanor.
+    constexpr int kCrouchDemeanor = 3;
+    static int s_appliedCrouch = 0;
+    static std::atomic<bool> s_syncCrouch{true};
+    static std::atomic<uint64_t> s_demeanorCmds{0};
+    static void SyncCompanionStance(bool crouched, uint64_t e)
+    {
+        if (!s_syncCrouch) crouched = false;
+        if (s_appliedCrouch == (int)crouched) return;
+        s_appliedCrouch = crouched;
+        s_demeanorOverride = crouched ? kCrouchDemeanor : -1;
+        if (uint64_t ctl = CompanionDemeanorCtl(e)) { s_companionCtl = ctl; SetCompanionDemeanor(ctl, crouched ? kCrouchDemeanor : 0); }
+        s_demeanorCmds++;
     }
 
     static void ApplyRemoteMoveTo(const StatePacket& r, uint64_t e)
@@ -676,6 +711,8 @@ namespace Coop
             s_remoteSpeed = s_remoteSpeed * 0.7f + v * 0.3f;   // smoothed m/s
         }
         memcpy(s_lastRemotePos, r.pos, sizeof(s_lastRemotePos)); s_lastRemoteT = now;
+        bool crouched = (r.flags & kFlagCrouched) != 0;
+        SyncCompanionStance(crouched, e);
         if (now - s_lastMoveCmd < 250) return;
         s_lastMoveCmd = now;
         float cur[3];
@@ -689,8 +726,6 @@ namespace Coop
             s_teleports++;
             return;
         }
-        bool crouched = (r.flags & kFlagCrouched) != 0;
-        SyncCompanionStance(crouched);
         int speed = crouched ? 0 : (s_remoteSpeed < 1.6f ? 0 : (s_remoteSpeed < 3.2f ? 1 : 2));
         CallMoveTo(r.pos, r.rot, speed);
     }
@@ -700,11 +735,12 @@ namespace Coop
         StatePacket r;
         {
             std::lock_guard<std::mutex> g(s_remoteLock);
-            if (!s_remoteAt || GetTickCount64() - s_remoteAt > kRemoteStaleMs) return;
-            r = s_remote;
+            if (!s_remoteAt || GetTickCount64() - s_remoteAt > kRemoteStaleMs) r.magic = 0;
+            else r = s_remote;
         }
         uint64_t e = EllieAddr();
         if (!e) return;
+        if (r.magic != kMagic) { SyncCompanionStance(false, e); return; }   // partner gone: give the stance back to the AI
         if (s_puppetMode == 1)
         {
             StatePacket shifted = r;
@@ -1012,6 +1048,7 @@ namespace Coop
         RunGameThreadJob();
         RunPendingNatives();
         s_ellieCached = EllieAddr();
+        s_companionCtl = CompanionDemeanorCtl(s_ellieCached);
         SyncAiGate((s_peerOn || s_recMode == 2) && s_puppetMode == 0);
         if (s_recMode == 1) RecordTick();
         if (s_recMode == 2) { PlayTick(); ApplyRemoteToCompanion(); return; }
@@ -1388,6 +1425,25 @@ namespace Coop
             sprintf_s(reply, replyLen, "devobj=%p onDisc(3ef3)=%u 3f2f=%u 3f3d=%u", obj, f[0], f[1], f[2]);
             return;
         }
+        if (strncmp(cmd, "dem", 3) == 0)
+        {
+            if (!RunOnGameThread(cmd, reply, replyLen)) strcpy_s(reply, replyLen, "err game thread did not run the job");
+            return;
+        }
+        if (strncmp(cmd, "gt:dem", 6) == 0)
+        {
+            // dem [idx|off]: force the companion's demeanor (0..5) through the SetDemeanor hook, or release it
+            uint64_t e = EllieAddr(), ctl = CompanionDemeanorCtl(e);
+            if (!ctl) { strcpy_s(reply, replyLen, "err no companion/controller"); return; }
+            int idx = -1;
+            if (strstr(cmd + 6, "off")) s_demeanorOverride = -1;
+            else if (sscanf_s(cmd + 6, "%d", &idx) == 1 && idx >= 0 && idx < 6) { s_companionCtl = ctl; s_demeanorOverride = idx; SetCompanionDemeanor(ctl, idx); }
+            uint32_t d[4]{}; uint8_t lk = 0;
+            SafeRead(ctl + 0x78, d, sizeof(d)); SafeRead(ctl + 0x8e, &lk, 1);
+            sprintf_s(reply, replyLen, "dem ctl=%llx +78=%u +7c=%u +80=%u +84=%u lock(8e)=%u override=%d rewrites=%llu hooked=%d", (unsigned long long)ctl, d[0], d[1], d[2], d[3], lk,
+                s_demeanorOverride.load(), (unsigned long long)s_demeanorRewrites.load(), s_setDemeanorTramp != 0);
+            return;
+        }
         if (strncmp(cmd, "gt:native?", 10) == 0)
         {
             // native? <name> [name...]: which DC script natives exist (lookup only, nothing is called)
@@ -1748,6 +1804,7 @@ namespace Coop
         // Patch Npc::Update before any game thread runs it; toggled later without re-patching.
         LOG(L"Coop: AI gate slot %d\n", GateSet(kNpcUpdateRva, 0, 0, false));
         LOG(L"Coop: Buddy::Init hook %s\n", InstallBuddyInitHook() ? L"ok" : L"FAILED");
+        LOG(L"Coop: SetDemeanor hook %s\n", InstallSetDemeanorHook() ? L"ok" : L"FAILED");
         HANDLE watch = CreateThread(nullptr, 0, CompanionWatchThread, nullptr, 0, nullptr);
         if (watch) SetThreadPriority(watch, THREAD_PRIORITY_BELOW_NORMAL);
         LOG(L"Coop: control server on 127.0.0.1:%u\n", kControlPort);
