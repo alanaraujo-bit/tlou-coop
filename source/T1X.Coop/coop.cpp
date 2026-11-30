@@ -1702,6 +1702,34 @@ namespace Coop
         LOG(L"Coop: GetPlayerIndex patched %d\n", (int)done);
     }
 
+    // ---- Crash log: an access violation inside the game writes its unwound call stack to T1X.Coop.crash.txt before the game's
+    // crash reporter takes over (first-chance VEH, returns CONTINUE_SEARCH so behaviour is unchanged).
+    static LONG CALLBACK CrashLogVeh(EXCEPTION_POINTERS* ep)
+    {
+        if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) >= 3) return EXCEPTION_CONTINUE_SEARCH;
+        uint64_t lo = (uint64_t)GetModuleHandleW(nullptr);
+        char buf[2048]; int off = 0;
+        off += sprintf_s(buf + off, sizeof(buf) - off, "AV rip=%llx (rva %llx) addr=%llx rcx=%llx rdx=%llx thread=%lu\r\nstack rvas:",
+            (unsigned long long)ep->ContextRecord->Rip, (unsigned long long)(ep->ContextRecord->Rip - lo), (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1],
+            (unsigned long long)ep->ContextRecord->Rcx, (unsigned long long)ep->ContextRecord->Rdx, GetCurrentThreadId());
+        CONTEXT c = *ep->ContextRecord;
+        for (int depth = 0; depth < 24 && off < 1900; depth++)
+        {
+            DWORD64 imageBase = 0;
+            PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(c.Rip, &imageBase, nullptr);
+            if (!rf) { uint64_t r = 0; if (!SafeRead(c.Rsp, &r, 8)) break; c.Rip = r; c.Rsp += 8; }   // leaf / cold chunk
+            else { void* hd = nullptr; DWORD64 ef = 0; RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, c.Rip, rf, &c, &hd, &ef, nullptr); }
+            if (!c.Rip) break;
+            off += sprintf_s(buf + off, sizeof(buf) - off, c.Rip > lo && c.Rip < lo + 0x8000000 ? " %llx" : " ext:%llx", (unsigned long long)(c.Rip > lo && c.Rip < lo + 0x8000000 ? c.Rip - lo : c.Rip));
+        }
+        off += sprintf_s(buf + off, sizeof(buf) - off, "\r\n");
+        HANDLE h = CreateFileW(L"T1X.Coop.crash.txt", FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, buf, (DWORD)off, &w, nullptr); CloseHandle(h); }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
     // ---- Research: hardware read breakpoint on the game thread, recording who touches an address ----
     static std::atomic<DWORD> s_gameThreadId{0};
     struct BpHit { uint64_t rip; uint64_t ret[12]; uint32_t count; uint64_t rcx, rdx; };
@@ -2997,6 +3025,7 @@ namespace Coop
         LOG(L"Coop: safe-point hook %s\n", InstallSafePointHook() ? L"ok" : L"FAILED");
         LOG(L"Coop: camera-request filter %s\n", InstallCameraRequestFilter() ? L"ok" : L"FAILED");
         LOG(L"Coop: gun-move camera hook %s\n", InstallGunMoveCameraHook() ? L"ok" : L"FAILED");
+        AddVectoredExceptionHandler(1, CrashLogVeh);   // crash stacks -> T1X.Coop.crash.txt
         s_roleCompanion = s_autoBecome;
         s_enemySync = GetPrivateProfileIntW(L"Coop", L"EnemySync", 1, ini) != 0;
         s_sharedDeath = GetPrivateProfileIntW(L"Coop", L"SharedDeath", 1, ini) != 0;
