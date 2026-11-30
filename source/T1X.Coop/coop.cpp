@@ -559,6 +559,35 @@ namespace Coop
         return slot;
     }
 
+    // ---- Call probes (research): count calls of a function and keep its last rcx/rdx ----
+    // shortcut: copies the prologue as is, so only probe functions whose first 14+ bytes hold no RIP-relative operand.
+    struct Probe { uint64_t rva; uintptr_t tramp; std::atomic<uint64_t> calls; std::atomic<uint64_t> rcx, rdx; };
+    static Probe s_probes[4];
+    template <int N>
+    static uint64_t ProbeHook(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+    {
+        Probe& p = s_probes[N];
+        p.calls++; p.rcx = a; p.rdx = b;
+        return ((Fn4)p.tramp)(a, b, c, d);
+    }
+    static void* const kProbeHooks[4] = { (void*)ProbeHook<0>, (void*)ProbeHook<1>, (void*)ProbeHook<2>, (void*)ProbeHook<3> };
+    static int ProbeSet(uint64_t rva)
+    {
+        for (int i = 0; i < 4; i++) if (s_probes[i].rva == rva) return i;
+        for (int i = 0; i < 4; i++)
+        {
+            if (s_probes[i].rva) continue;
+            uintptr_t addr = (uintptr_t)GetModuleHandleW(nullptr) + rva;
+            size_t len = Memory::GetInstructionSize(addr, 14);
+            uintptr_t tramp = len ? Memory::CreatePrologueHook(addr, 14) : 0;
+            if (!tramp) return -1;
+            s_probes[i].tramp = tramp; s_probes[i].rva = rva;
+            Memory::DetourFunction64((void*)addr, kProbeHooks[i], (DWORD)len);
+            return i;
+        }
+        return -1;
+    }
+
     // ---- Companion look swap: spawn the companion with another character's look ----
     // Buddy::Init(this, const ProcessSpawnInfo&) runs before the look is applied. We rewrite the look
     // SID inside the spawn info (and one pointer level below) when it matches the companion's look.
@@ -606,7 +635,7 @@ namespace Coop
     // ---- Peer link: exchange local player locator, apply the remote one to the companion ----
     constexpr uint64_t kRotOffset = 0x1c0;          // quaternion (x,y,z,w) following the position
     constexpr uint32_t kMagic = 0x4F434C54;         // "TLCO"
-    constexpr uint16_t kVersion = 5;               // v2: flags (bit0 crouched); v3: task name; v4: health; v5: world packets (enemies, reports)
+    constexpr uint16_t kVersion = 6;               // v2: flags (bit0 crouched); v3: task name; v4: health; v5: world packets (enemies, reports); v6: aim ray in pad packets
     constexpr uint16_t kKindState = 1, kKindEnemies = 2, kKindReport = 3;
     constexpr ULONGLONG kRemoteStaleMs = 500;
 
@@ -980,11 +1009,13 @@ namespace Coop
     struct EnemyPacket { EnemyHeader h; EnemyEntry e[kMaxEnemies]; };
     struct ReportPacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; StringId64 sid; int32_t health; uint32_t flags; };
     constexpr size_t kPadBytes = 0x540;            // the engine's processed pad state (memset size in the input update)
-    struct PadPacket { EnemyHeader h; float camYaw; uint8_t pad[kPadBytes]; };
+    // ray: the sender's reticle ray (origin x,y,z, direction x,y,z); direction all zero = not aiming / no fresh ray
+    // shots: running count of the sender's real shots (the receiver fires the second Joel once per new shot)
+    struct PadPacket { EnemyHeader h; float camYaw; float ray[6]; uint32_t shots; uint8_t pad[kPadBytes]; };
 #pragma pack(pop)
     constexpr uint16_t kKindPad = 4;
     constexpr size_t kPadButtonsOffset = 0x528;    // button bitmask: L1 0x100, L2 0x200, R1 0x1000, R2 0x2000
-    constexpr uint64_t kPadAimFireBits = 0x2000;   // R2 (fire) only: aiming works since GunMove::UpdateCamera is skipped for him
+    constexpr uint64_t kPadAimFireBits = 0x2000;   // R2 (fire) only: aiming works since GunMove::UpdateCamera is skipped for him; shots come as events
     static std::atomic<bool> s_stripAim{true};
     constexpr uint64_t kActivePadRva = 0x81e6f10;   // processed state of the active input device (pad or keyboard)
     static std::mutex s_remotePadLock;
@@ -1022,6 +1053,7 @@ namespace Coop
             if (n != (int)sizeof(PadPacket)) return false;
             auto p = (const PadPacket*)buf;
             if (!std::isfinite(p->camYaw) || fabsf(p->camYaw) > 10.0f) return false;
+            for (int i = 0; i < 6; i++) if (!std::isfinite(p->ray[i]) || fabsf(p->ray[i]) > (i < 3 ? 100000.0f : 2.0f)) return false;
             // Pad floats come from the network: drop non-finite or out-of-range stick values (the rest is flags/counters).
             const float* f = (const float*)p->pad;
             for (int i = 0; i < 8; i++) if (!std::isfinite(f[i]) || fabsf(f[i]) > 2.0f) return false;
@@ -1544,6 +1576,121 @@ namespace Coop
         return true;
     }
 
+    // ---- Second Joel aims with the partner's camera ----
+    // GetReticleRay(PlayerReticle* r, RayOut* out) (rva 0x199b9bc, *(r+0) = Player*) returns the camera ray a shot uses (weapon
+    // ray builder 0x1db86a0; the origin is then projected on the neck_helper bone). out: +0 valid byte, +1 byte, +0x10 origin
+    // (x,y,z,1), +0x20 direction (x,y,z,0). The local Joel's ray is sampled for the pad packet; the second Joel's is replaced by
+    // the partner's. Auto-aim (PlayerAimController::GetAutoAimPoint rva 0x181752c, pac+8 = Player) reads the local camera, so
+    // it is turned off for him.
+    constexpr uint64_t kReticleRayRva = 0x199b9bc, kAutoAimPointRva = 0x181752c;
+    static uintptr_t s_rayTramp = 0, s_autoAimTramp = 0;
+    static std::mutex s_rayLock;
+    static float s_localRay[6]; static ULONGLONG s_localRayAt = 0;
+    static std::atomic<uint64_t> s_rayLocal{0}, s_rayP2{0}, s_rayP2Calls{0}, s_autoAimSkips{0};
+    static bool IsSecondJoel(uint64_t player)
+    {
+        uint32_t id = 0;
+        return s_splitInput && s_p2Id && player && SafeRead(player + 0x98, &id, 4) && id == s_p2Id;
+    }
+    static uint64_t ReticleRayHook(uint64_t r, uint64_t out, uint64_t c, uint64_t d)
+    {
+        uint64_t res = ((Fn4)s_rayTramp)(r, out, c, d);
+        uint64_t player = 0;
+        if (!s_twoJoels || !out || !SafeRead(r, &player, 8) || !player) return res;
+        float* o = (float*)(out + 0x10);   // out was just written by the original: plain access is safe
+        if (IsSecondJoel(player))
+        {
+            s_rayP2Calls++;
+            float ray[6];
+            {
+                std::lock_guard<std::mutex> g(s_remotePadLock);
+                if (!s_remotePadAt || GetTickCount64() - s_remotePadAt > 250) return res;
+                memcpy(ray, s_remotePad.ray, sizeof(ray));
+            }
+            if (ray[3] == 0 && ray[4] == 0 && ray[5] == 0) return res;
+            *(uint16_t*)out = 0x0101;
+            o[0] = ray[0]; o[1] = ray[1]; o[2] = ray[2]; o[3] = 1.0f;
+            o[4] = ray[3]; o[5] = ray[4]; o[6] = ray[5]; o[7] = 0.0f;
+            s_rayP2++;
+        }
+        else if (*(uint8_t*)out)
+        {
+            float l = sqrtf(o[4] * o[4] + o[5] * o[5] + o[6] * o[6]);
+            if (!(l > 1e-4f) || !std::isfinite(o[0] + o[1] + o[2])) return res;
+            std::lock_guard<std::mutex> g(s_rayLock);
+            s_localRay[0] = o[0]; s_localRay[1] = o[1]; s_localRay[2] = o[2];
+            s_localRay[3] = o[4] / l; s_localRay[4] = o[5] / l; s_localRay[5] = o[6] / l;
+            s_localRayAt = GetTickCount64();
+            s_rayLocal++;
+        }
+        return res;
+    }
+    static uint64_t AutoAimPointHook(uint64_t pac, uint64_t pt, uint64_t h, uint64_t d)
+    {
+        uint64_t player = 0;
+        if (s_twoJoels && SafeRead(pac + 8, &player, 8) && IsSecondJoel(player)) { s_autoAimSkips++; return 0; }
+        return ((Fn4)s_autoAimTramp)(pac, pt, h, d);
+    }
+    // Shots. R2 replicated through the second Joel's joypad does not reach his fire queue (an injected R2 does not fire the
+    // local Joel either), so shots travel as events: a byte stub at the weapon ray builder (rva 0x1db86a0, rdx = shooting
+    // Player, 8 arguments, so no C frame) counts the shots of every Player except the second Joel; the receiver calls the
+    // fire-queue enqueue PlayerFireController slot +0x48 (rva 0x18bd4b0, (pfc, 0) like the native player-fire-weapon-at-reticle)
+    // on the second Joel's controller ([Player+0x30a0]) for each new shot, and his ray comes from ReticleRayHook.
+    constexpr uint64_t kWeaponRayRva = 0x1db86a0, kFireEnqueueRva = 0x18bd4b0;
+    constexpr uint64_t kFireControllerOffset = 0x30a0;
+    struct alignas(8) ShotStubData { uint64_t p2; uint64_t localShots; };
+    static ShotStubData s_shotData{};               // p2 refreshed by the game thread; localShots incremented by the stub
+    static uint32_t s_remoteShotsSeen = 0; static bool s_remoteShotsInit = false;
+    static std::atomic<uint64_t> s_p2Shots{0};
+    static bool InstallShotCounter()
+    {
+        uint8_t* fn = (uint8_t*)GetModuleHandleW(nullptr) + kWeaponRayRva;
+        static const uint8_t expect[14] = { 0x48, 0x8b, 0xc4, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57 };
+        if (memcmp(fn, expect, 14) != 0) return false;
+        uintptr_t tramp = Memory::CreatePrologueHook((uintptr_t)fn, 14);
+        uint8_t* s = (uint8_t*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!tramp || !s) return false;
+        uint64_t data = (uint64_t)&s_shotData;
+        size_t o = 0;
+        s[o++] = 0x48; s[o++] = 0xB8; memcpy(s + o, &data, 8); o += 8;   // mov rax, &s_shotData
+        s[o++] = 0x48; s[o++] = 0x3B; s[o++] = 0x10;                     // cmp rdx, [rax]
+        s[o++] = 0x74; s[o++] = 0x05;                                     // je original (+5)
+        s[o++] = 0xF0; s[o++] = 0x48; s[o++] = 0xFF; s[o++] = 0x40; s[o++] = 0x08;   // lock inc qword [rax+8]
+        s[o++] = 0xFF; s[o++] = 0x25; memset(s + o, 0, 4); o += 4; memcpy(s + o, &tramp, 8); o += 8;   // original: jmp [rip]
+        Memory::DetourFunction64(fn, s, 14);
+        return true;
+    }
+    // Game thread: fire the second Joel once per new remote shot (at most 3 per frame; a burst after a stall is dropped).
+    static void SecondJoelShotsTick(uint64_t p2)
+    {
+        s_shotData.p2 = p2;
+        uint32_t shots; ULONGLONG at;
+        { std::lock_guard<std::mutex> g(s_remotePadLock); shots = s_remotePad.shots; at = s_remotePadAt; }
+        if (!at || GetTickCount64() - at > 250 || !p2) { s_remoteShotsInit = false; return; }
+        if (!s_remoteShotsInit) { s_remoteShotsSeen = shots; s_remoteShotsInit = true; return; }
+        uint32_t n = shots - s_remoteShotsSeen;
+        s_remoteShotsSeen = shots;
+        if (n == 0 || n > 3) return;
+        uint64_t pfc = 0;
+        if (!SafeRead(p2 + kFireControllerOffset, &pfc, 8) || !pfc) return;
+        auto enqueue = (uint64_t (*)(uint64_t, uint64_t))((uintptr_t)GetModuleHandleW(nullptr) + kFireEnqueueRva);
+        for (uint32_t i = 0; i < n; i++) { enqueue(pfc, 0); s_p2Shots++; }
+    }
+    static bool InstallAimRayHooks()
+    {
+        uintptr_t lo = (uintptr_t)GetModuleHandleW(nullptr), ray = lo + kReticleRayRva, aa = lo + kAutoAimPointRva;
+        static const uint8_t rayExpect[14] = { 0x48, 0x89, 0x5c, 0x24, 0x18, 0x55, 0x48, 0x8d, 0xac, 0x24, 0xc0, 0xfc, 0xff, 0xff };
+        static const uint8_t aaExpect[16] = { 0x48, 0x8b, 0xc4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0x6c };
+        if (memcmp((void*)ray, rayExpect, 14) != 0 || memcmp((void*)aa, aaExpect, 16) != 0) return false;
+        size_t rayLen = Memory::GetInstructionSize(ray, 14), aaLen = Memory::GetInstructionSize(aa, 14);
+        s_rayTramp = rayLen ? Memory::CreatePrologueHook(ray, 14) : 0;
+        s_autoAimTramp = aaLen ? Memory::CreatePrologueHook(aa, 14) : 0;
+        if (!s_rayTramp || !s_autoAimTramp) return false;
+        Memory::DetourFunction64((void*)ray, (void*)ReticleRayHook, (DWORD)rayLen);
+        Memory::DetourFunction64((void*)aa, (void*)AutoAimPointHook, (DWORD)aaLen);
+        return true;
+    }
+
     // Game thread: refresh CM[1] and apply the second Joel's player index.
     static void PlayerIndexTick(uint64_t p2)
     {
@@ -1973,6 +2120,12 @@ namespace Coop
         static PadPacket pk;
         pk.h = { kMagic, kVersion, kKindPad, ++s_enemySeq, 0, 0 };
         pk.camYaw = s_localCamYaw;
+        {
+            std::lock_guard<std::mutex> g(s_rayLock);
+            if (s_localRayAt && GetTickCount64() - s_localRayAt < 200) memcpy(pk.ray, s_localRay, sizeof(pk.ray));
+            else memset(pk.ray, 0, sizeof(pk.ray));
+        }
+        pk.shots = (uint32_t)s_shotData.localShots;
         if (!SafeRead((uint64_t)GetModuleHandleW(nullptr) + kActivePadRva, pk.pad, sizeof(pk.pad))) return;
         SendWorld(&pk, sizeof(pk));
         s_padPktSent++;
@@ -2002,8 +2155,7 @@ namespace Coop
             if (s_remotePadAt && GetTickCount64() - s_remotePadAt < 250)
             {
                 memcpy(s_p2Pad, s_remotePad.pad, sizeof(s_p2Pad));
-                // shortcut: the second Joel aims but does not fire yet: his aim ray still comes from the local camera and his shots
-                // would double the partner's reported damage. R2 (Pad+0x528 bit 0x2000) is cleared until the aim ray uses the remote camera.
+                // R2 (Pad+0x528 bit 0x2000) is cleared: the second Joel fires from shot events (SecondJoelShotsTick), not from the pad.
                 if (s_stripAim) *(uint64_t*)(s_p2Pad + kPadButtonsOffset) &= ~kPadAimFireBits;
                 // stick = R(yaw) * world (calibrated by the steering test), so remote -> local is R(local - remote)
                 RotateLeftStick(s_p2Pad, s_localCamYaw - s_remotePad.camYaw);
@@ -2011,6 +2163,7 @@ namespace Coop
             }
             else { memset(s_p2Pad, 0, sizeof(s_p2Pad)); s_p2PadLive = true; }   // partner gone: the second Joel stands still
         }
+        SecondJoelShotsTick(SecondPlayer());
         // Drift correction by steering: teleporting a Player without a process record crashes, so when the second
         // Joel is off the partner's real position the left stick is biased toward it (in the local camera frame).
         StatePacket r; ULONGLONG at;
@@ -2487,6 +2640,18 @@ namespace Coop
             return;
         }
         if (strncmp(cmd, "gt:p2kill", 9) == 0) { s_killP2Pending = true; sprintf_s(reply, replyLen, "kill queued for the safe point (safePoints=%llu kills=%llu)", (unsigned long long)s_safePoints.load(), (unsigned long long)s_p2Kills.load()); return; }
+        if (strncmp(cmd, "probe", 5) == 0)
+        {
+            // probe [<rva hex>]: install a call counter (research; prologue must be RIP-relative free), then list all probes
+            unsigned long long rva = 0;
+            if (sscanf_s(cmd + 5, "%llx", &rva) == 1 && ProbeSet(rva) < 0) { strcpy_s(reply, replyLen, "err probe slots full or hook failed"); return; }
+            reply[0] = 0;
+            for (auto& p : s_probes)
+                if (p.rva) { size_t n = strlen(reply); _snprintf_s(reply + n, replyLen - n, _TRUNCATE, "%llx: calls=%llu rcx=%llx rdx=%llx | ", (unsigned long long)p.rva,
+                    (unsigned long long)p.calls.load(), (unsigned long long)p.rcx.load(), (unsigned long long)p.rdx.load()); }
+            if (!reply[0]) strcpy_s(reply, replyLen, "no probes");
+            return;
+        }
         if (strncmp(cmd, "joel2", 5) == 0)
         {
             // joel2 [on|off]: two-Joels mode (second Joel driven by the partner's pad over the network)
@@ -2497,6 +2662,12 @@ namespace Coop
             ULONGLONG age; { std::lock_guard<std::mutex> g(s_remotePadLock); age = s_remotePadAt ? GetTickCount64() - s_remotePadAt : 0; }
             sprintf_s(reply, replyLen, "joel2 on=%d camYaw=%.2f padSent=%llu padRecv=%llu padAge=%llums steers=%llu p2=%llx id=%u steer=%.0f,%.0f", (int)s_twoJoels.load(), s_localCamYaw,
                 (unsigned long long)s_padPktSent.load(), (unsigned long long)s_padPktRecv.load(), age, (unsigned long long)s_p2Snaps.load(), (unsigned long long)SecondPlayer(), s_p2Id.load(), s_steerSign[0], s_steerSign[1]);
+            float lr[6]; ULONGLONG lrAge; { std::lock_guard<std::mutex> g(s_rayLock); memcpy(lr, s_localRay, sizeof(lr)); lrAge = s_localRayAt ? GetTickCount64() - s_localRayAt : 0; }
+            size_t n = strlen(reply);
+            float rr[6]; { std::lock_guard<std::mutex> g(s_remotePadLock); memcpy(rr, s_remotePad.ray, sizeof(rr)); }
+            _snprintf_s(reply + n, replyLen - n, _TRUNCATE, " shots local=%llu p2=%llu strip=%d rayLocal=%llu rayP2=%llu/%llu autoAimSkips=%llu localRay=%.2f,%.2f,%.2f dir=%.3f,%.3f,%.3f age=%llums remoteRay=%.2f,%.2f,%.2f dir=%.3f,%.3f,%.3f",
+                (unsigned long long)s_shotData.localShots, (unsigned long long)s_p2Shots.load(), (int)s_stripAim.load(), (unsigned long long)s_rayLocal.load(), (unsigned long long)s_rayP2.load(), (unsigned long long)s_rayP2Calls.load(), (unsigned long long)s_autoAimSkips.load(),
+                lr[0], lr[1], lr[2], lr[3], lr[4], lr[5], lrAge, rr[0], rr[1], rr[2], rr[3], rr[4], rr[5]);
             return;
         }
         if (strncmp(cmd, "split", 5) == 0)
@@ -3025,6 +3196,8 @@ namespace Coop
         LOG(L"Coop: safe-point hook %s\n", InstallSafePointHook() ? L"ok" : L"FAILED");
         LOG(L"Coop: camera-request filter %s\n", InstallCameraRequestFilter() ? L"ok" : L"FAILED");
         LOG(L"Coop: gun-move camera hook %s\n", InstallGunMoveCameraHook() ? L"ok" : L"FAILED");
+        LOG(L"Coop: aim ray hooks %s\n", InstallAimRayHooks() ? L"ok" : L"FAILED");
+        LOG(L"Coop: shot counter %s\n", InstallShotCounter() ? L"ok" : L"FAILED");
         AddVectoredExceptionHandler(1, CrashLogVeh);   // crash stacks -> T1X.Coop.crash.txt
         s_roleCompanion = s_autoBecome;
         s_enemySync = GetPrivateProfileIntW(L"Coop", L"EnemySync", 1, ini) != 0;

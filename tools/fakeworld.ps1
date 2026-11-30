@@ -22,7 +22,7 @@ while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
     if ($Play -eq 'host' -and $Name) {
         $p = $Pos -split ','
         $b = New-Object byte[] (16 + 40)
-        [BitConverter]::GetBytes([uint32]0x4F434C54).CopyTo($b, 0); [BitConverter]::GetBytes([uint16]5).CopyTo($b, 4)
+        [BitConverter]::GetBytes([uint32]0x4F434C54).CopyTo($b, 0); [BitConverter]::GetBytes([uint16]6).CopyTo($b, 4)
         [BitConverter]::GetBytes([uint16]2).CopyTo($b, 6); $seq++; [BitConverter]::GetBytes([uint32]$seq).CopyTo($b, 8)
         [BitConverter]::GetBytes([uint16]1).CopyTo($b, 12)
         [BitConverter]::GetBytes((Sid $Name)).CopyTo($b, 16)
@@ -42,7 +42,7 @@ while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
             }
             if ($Play -eq 'companion' -and $Name -and $sentRep -lt 3) {
                 $r = New-Object byte[] 28
-                [BitConverter]::GetBytes([uint32]0x4F434C54).CopyTo($r, 0); [BitConverter]::GetBytes([uint16]5).CopyTo($r, 4)
+                [BitConverter]::GetBytes([uint32]0x4F434C54).CopyTo($r, 0); [BitConverter]::GetBytes([uint16]6).CopyTo($r, 4)
                 [BitConverter]::GetBytes([uint16]3).CopyTo($r, 6); $seq++; [BitConverter]::GetBytes([uint32]$seq).CopyTo($r, 8)
                 [BitConverter]::GetBytes((Sid $Name)).CopyTo($r, 12)
                 [BitConverter]::GetBytes([int32]$(if ($Kill) { 0 } else { $Health })).CopyTo($r, 20)

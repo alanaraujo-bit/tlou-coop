@@ -98,7 +98,7 @@ A história técnica completa está em **[docs/ARCHITECTURE.md](docs/ARCHITECTUR
 | Rede, HUD, vida | ✅ Pronto | Sessões de teste reais entre dois PCs |
 | Agachar | ✅ Pronto | — |
 | **Mirar / atirar no fantoche** | 🟡 Parcial | O dano que o companion causa já vale no host (via mundo compartilhado). A Ellie NPC ainda não saca a arma fora de combate. |
-| **Dois Joels** (parceiro controla um segundo Joel real) | 🟡 Experimental | Criar, controles separados e rede funcionam; falta mirar/câmera do segundo Joel. |
+| **Dois Joels** (parceiro controla um segundo Joel real) | 🟡 Experimental | Criar, controles separados, rede, mira e tiro pela câmera do parceiro funcionam; faltam pose do tronco, espingarda e ciclo de vida (restart/troca de fase). |
 | Modelo do Joel no PC do companion | 🔴 Bloqueado | A companheira feminina não aceita o modelo do Joel; precisa de um arquétipo masculino na fase. |
 | Inimigos, mortes e checkpoints compartilhados | 🟡 v1 | Vida, morte e posição dos inimigos + morte compartilhada. Falta: animações de ataque idênticas, itens e portas. |
 | Capítulos com Tess, Bill, Henry… | 🟡 Parcial | O fantoche já usa a companhia do capítulo (testado com a Tess: anda e agacha). O companion ainda joga com o visual da Ellie. |
