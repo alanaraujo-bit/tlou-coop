@@ -380,12 +380,14 @@ namespace Coop
     static std::atomic<bool> s_ellieForce{false};
     static float s_ellieOffset[3]{};
 
+    static bool LooksLikeNpc(uint64_t obj, uint64_t lo);
     static uint64_t EllieAddr()
     {
         uint64_t slot = s_ellieSlot, a = 0, b = 0;
         if (!slot || !SafeRead(slot, &a, 8) || !SafeRead(slot + 8, &b, 8) || a != b) return 0;
         uint64_t vt = 0;
-        if (!SafeRead(a, &vt, 8) || vt != (uint64_t)GetModuleHandleW(nullptr) + kEllieVtRva) return 0;
+        uint64_t lo = (uint64_t)GetModuleHandleW(nullptr);
+        if (!SafeRead(a, &vt, 8) || (vt != lo + kEllieVtRva && !LooksLikeNpc(a, lo))) return 0;   // census slots may hold other buddy classes
         return a;
     }
 
@@ -404,6 +406,60 @@ namespace Coop
             if (s->n < 32) { s->slots[s->n] = base + k; s->targets[s->n] = p; }
             s->n++;
         }
+    }
+
+    // ---- NPC census: every process record (slot pair + 0x7f header) whose object looks like an NPC ----
+    // NPC test: obj+0x1d18 -> controller whose vtable is the NPC controller class seen on Ellie and enemies.
+    constexpr uint64_t kNpcCtlVtRva = 0x3092bf8;
+    struct NpcScan { uint64_t lo, ctlVt; uint64_t slots[128]; uint64_t objs[128]; int n; };
+    static bool LooksLikeNpc(uint64_t obj, uint64_t lo)
+    {
+        uint64_t vt = 0, p = 0, pvt = 0;
+        return SafeRead(obj, &vt, 8) && vt > lo && vt < lo + 0x8000000 && SafeRead(obj + 0x1d18, &p, 8) &&
+               SafeRead(p, &pvt, 8) && pvt == lo + kNpcCtlVtRva;
+    }
+    static void NpcScanChunk(uint64_t base, const uint8_t* d, size_t len, void* ctx)
+    {
+        auto s = (NpcScan*)ctx;
+        for (size_t k = 0x40; k + 16 <= len; k += 8)
+        {
+            uint64_t p = *(const uint64_t*)(d + k);
+            if (p < 0x10000 || (p & 15) || p != *(const uint64_t*)(d + k + 8)) continue;
+            if ((*(const uint64_t*)(d + k - 0x40) >> 56) != 0x7f) continue;   // process-record header
+            if (!LooksLikeNpc(p, s->lo)) continue;
+            bool dup = false;
+            for (int i = 0; i < s->n && i < 128; i++) if (s->objs[i] == p) { dup = true; break; }
+            if (dup) continue;
+            if (s->n < 128) { s->slots[s->n] = base + k; s->objs[s->n] = p; }
+            s->n++;
+        }
+    }
+    // Fills slots[] with NPC record slots (stable handles; deref slot for the current address). ~1 s.
+    static int ScanNpcSlots(uint64_t* slots, int maxOut)
+    {
+        static std::mutex lock; std::lock_guard<std::mutex> g(lock);
+        static NpcScan s;
+        memset(&s, 0, sizeof(s));
+        s.lo = (uint64_t)GetModuleHandleW(nullptr);
+        ForEachPlayerHeapChunk(NpcScanChunk, &s);
+        int n = min(s.n, min(maxOut, 128));
+        memcpy(slots, s.slots, n * sizeof(uint64_t));
+        return n;
+    }
+    static uint64_t SlotObj(uint64_t slot)
+    {
+        uint64_t a = 0, b = 0;
+        if (!slot || !SafeRead(slot, &a, 8) || !SafeRead(slot + 8, &b, 8) || a != b) return 0;
+        return LooksLikeNpc(a, (uint64_t)GetModuleHandleW(nullptr)) ? a : 0;
+    }
+    // Game thread only: the NPC's script name (vfunc 0x28), e.g. "ellie".
+    static const char* NpcName(uint64_t obj)
+    {
+        uint64_t vt = 0, fn = 0;
+        if (!obj || !SafeRead(obj, &vt, 8) || !SafeRead(vt + 0x28, &fn, 8) || !fn) return nullptr;
+        const char* n = ((const char* (*)(uint64_t))fn)(obj);
+        char probe[2];
+        return (n && SafeRead((uint64_t)n, probe, 1)) ? n : nullptr;
     }
 
     // Finds the companion's record slot: a slot pair pointing at a companion-vtable object, inside a
@@ -527,7 +583,8 @@ namespace Coop
     // ---- Peer link: exchange local player locator, apply the remote one to the companion ----
     constexpr uint64_t kRotOffset = 0x1c0;          // quaternion (x,y,z,w) following the position
     constexpr uint32_t kMagic = 0x4F434C54;         // "TLCO"
-    constexpr uint16_t kVersion = 4;               // v2: flags (bit0 crouched); v3: task name; v4: health
+    constexpr uint16_t kVersion = 5;               // v2: flags (bit0 crouched); v3: task name; v4: health; v5: world packets (enemies, reports)
+    constexpr uint16_t kKindState = 1, kKindEnemies = 2, kKindReport = 3;
     constexpr ULONGLONG kRemoteStaleMs = 500;
 
 #pragma pack(push, 1)
@@ -556,19 +613,23 @@ namespace Coop
         return q > 0.9f && q < 1.1f;
     }
 
+    static bool AcceptWorldPacket(const uint8_t* buf, int n);
     static DWORD WINAPI PeerRecvThread(LPVOID)
     {
+        static uint8_t buf[2048];
         StatePacket pk;
         for (;;)
         {
             SOCKET s = s_peerSock;
             if (s == INVALID_SOCKET) return 0;
             sockaddr_in from{}; int fromLen = sizeof(from);
-            int n = recvfrom(s, (char*)&pk, sizeof(pk), 0, (sockaddr*)&from, &fromLen);
+            int n = recvfrom(s, (char*)buf, sizeof(buf), 0, (sockaddr*)&from, &fromLen);
             if (n == SOCKET_ERROR) { if (!s_peerOn) return 0; Sleep(1); continue; }
+            if (from.sin_addr.s_addr != s_peerAddr.sin_addr.s_addr) { s_rejected++; continue; }
+            if (n != sizeof(pk)) { if (!AcceptWorldPacket(buf, n)) s_rejected++; continue; }
+            memcpy(&pk, buf, sizeof(pk));
             // Trust boundary: only the configured peer, exact size, known magic/version, sane floats.
-            if (n != sizeof(pk) || from.sin_addr.s_addr != s_peerAddr.sin_addr.s_addr || pk.magic != kMagic ||
-                pk.version != kVersion || !SaneLocator(pk.pos, pk.rot)) { s_rejected++; continue; }
+            if (pk.magic != kMagic || pk.version != kVersion || pk.kind != kKindState || !SaneLocator(pk.pos, pk.rot)) { s_rejected++; continue; }
             // Task name is display-only text from the network: force termination and printable chars.
             pk.task[sizeof(pk.task) - 1] = 0;
             for (char& ch : pk.task) if (ch && (ch < 32 || ch > 126)) ch = '?';
@@ -754,13 +815,243 @@ namespace Coop
         WriteProcessMemory(GetCurrentProcess(), (LPVOID)(e + kRotOffset), r.rot, sizeof(r.rot), &w);
     }
 
+    // ---- Shared world v1: enemies (host authoritative) ----
+    // Both PCs run the same level, so NPCs carry the same script names (spawner names). The host streams
+    // every NPC's locator/health; the companion kills, heals down and re-places its copies, and reports
+    // damage/kills it dealt so the host applies them. The companion character itself is excluded.
+    static std::atomic<bool> s_roleCompanion{false};
+    static std::atomic<bool> s_enemySync{true};
+    static const char* const kCompanionName = "ellie";   // shortcut: Ellie only; per-chapter buddy names come with step 4.
+
+    using Native_t = void (*)(uint64_t*, uint32_t, uint64_t*);
+    static uintptr_t NativeFn(const char* name)
+    {
+        static struct { StringId64 sid; uintptr_t fn; } cache[32]; static int n = 0;
+        StringId64 sid = SID(name);
+        for (int i = 0; i < n; i++) if (cache[i].sid == sid) return cache[i].fn;
+        uintptr_t entry = ScriptManager_LookupClass ? ScriptManager_LookupClass(sid, 0) : 0, fn = 0;
+        if (!entry || !SafeRead(entry + 8, &fn, 8) || fn < (uintptr_t)GetModuleHandleW(nullptr)) fn = 0;
+        if (fn && n < 32) cache[n++] = { sid, fn };
+        return fn;
+    }
+    // Game thread only.
+    static uint64_t CallNative(const char* name, std::initializer_list<uint64_t> args)
+    {
+        uintptr_t fn = NativeFn(name);
+        if (!fn) return 0;
+        uint64_t argv[8]{}; uint32_t argc = 0;
+        for (uint64_t a : args) if (argc < 8) argv[argc++] = a;
+        uint64_t ret = 0;
+        ((Native_t)fn)(&ret, argc, argv);
+        return ret;
+    }
+    static uint64_t FloatArg(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+
+    // Census: the scan thread fills s_censusNew; Tick() resolves names (game thread) into s_npcs.
+    struct NpcRec { uint64_t slot; StringId64 sid; char name[48]; };
+    static std::mutex s_npcLock;
+    static NpcRec s_npcs[128]; static int s_npcCount = 0;
+    static uint64_t s_censusNew[128]; static int s_censusNewN = 0; static std::atomic<bool> s_censusReady{false};
+
+    static void MergeCensus()   // game thread
+    {
+        if (!s_censusReady) return;
+        static NpcRec next[128]; int m = 0;
+        std::lock_guard<std::mutex> g(s_npcLock);
+        for (int i = 0; i < s_censusNewN && m < 128; i++)
+        {
+            uint64_t slot = s_censusNew[i];
+            int old = -1;
+            for (int j = 0; j < s_npcCount; j++) if (s_npcs[j].slot == slot) { old = j; break; }
+            if (old >= 0) { next[m++] = s_npcs[old]; continue; }
+            const char* nm = NpcName(SlotObj(slot));
+            if (!nm) continue;
+            NpcRec r{ slot, 0, {} };
+            strncpy_s(r.name, nm, _TRUNCATE);
+            r.sid = SID(r.name);
+            next[m++] = r;
+        }
+        memcpy(s_npcs, next, m * sizeof(NpcRec)); s_npcCount = m;
+        s_censusReady = false;
+        // The companion is the NPC with the buddy's name: a stable handle even when her class/vtable changes.
+        for (int j = 0; j < m; j++)
+            if (strcmp(s_npcs[j].name, kCompanionName) == 0 && s_ellieSlot != s_npcs[j].slot) s_ellieSlot = s_npcs[j].slot;
+    }
+
+    static DWORD WINAPI CensusThread(LPVOID)
+    {
+        for (;;)
+        {
+            Sleep(2000);
+            if (!PlayerPtrAddr || s_censusReady) continue;
+            uint64_t slots[128];
+            int n = ScanNpcSlots(slots, 128);
+            memcpy(s_censusNew, slots, n * sizeof(uint64_t)); s_censusNewN = n;
+            s_censusReady = true;
+        }
+    }
+
+#pragma pack(push, 1)
+    struct EnemyEntry { StringId64 sid; float pos[3]; float rot[4]; int16_t health; uint8_t flags; uint8_t pad; };
+    struct EnemyHeader { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; uint16_t count; uint16_t pad; };
+    constexpr int kMaxEnemies = 32;
+    struct EnemyPacket { EnemyHeader h; EnemyEntry e[kMaxEnemies]; };
+    struct ReportPacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; StringId64 sid; int32_t health; uint32_t flags; };
+#pragma pack(pop)
+    constexpr uint8_t kEnemyDead = 1;
+
+    static std::mutex s_enemyLock;
+    static EnemyPacket s_hostEnemies{}; static ULONGLONG s_hostEnemiesAt = 0; static bool s_hostEnemiesNew = false;
+    static ReportPacket s_reports[64]; static int s_reportN = 0;
+    static std::atomic<uint64_t> s_enemyPktSent{0}, s_enemyPktRecv{0}, s_reportsSent{0}, s_reportsRecv{0}, s_enemyKills{0}, s_enemyHeals{0}, s_enemyMoves{0};
+    static uint32_t s_enemySeq = 0;
+
+    // Receive-thread validation for the world packets (trust boundary).
+    static bool AcceptWorldPacket(const uint8_t* buf, int n)
+    {
+        if (n < (int)sizeof(EnemyHeader)) return false;
+        auto h = (const EnemyHeader*)buf;
+        if (h->magic != kMagic || h->version != kVersion) return false;
+        if (h->kind == kKindEnemies)
+        {
+            if (h->count > kMaxEnemies || n != (int)(sizeof(EnemyHeader) + h->count * sizeof(EnemyEntry))) return false;
+            auto e = (const EnemyEntry*)(buf + sizeof(EnemyHeader));
+            for (int i = 0; i < h->count; i++)
+                if (!SaneLocator(e[i].pos, e[i].rot) || e[i].health < -1000 || e[i].health > 30000) return false;
+            std::lock_guard<std::mutex> g(s_enemyLock);
+            memcpy(&s_hostEnemies, buf, n); s_hostEnemiesAt = GetTickCount64(); s_hostEnemiesNew = true;
+            s_enemyPktRecv++;
+            return true;
+        }
+        if (h->kind == kKindReport)
+        {
+            if (n != (int)sizeof(ReportPacket)) return false;
+            auto r = (const ReportPacket*)buf;
+            if (r->health < -1000 || r->health > 30000) return false;
+            std::lock_guard<std::mutex> g(s_enemyLock);
+            if (s_reportN < 64) s_reports[s_reportN++] = *r;
+            s_reportsRecv++;
+            return true;
+        }
+        return false;
+    }
+
+    static void SendWorld(const void* p, int len)
+    {
+        if (s_peerSock != INVALID_SOCKET) sendto(s_peerSock, (const char*)p, len, 0, (sockaddr*)&s_peerAddr, sizeof(s_peerAddr));
+    }
+
+    static bool IsCompanionRec(const NpcRec& r) { return strcmp(r.name, kCompanionName) == 0; }
+
+    // Host: stream every NPC (10 Hz) and apply the companion's damage/kill reports.
+    static void HostWorldTick()
+    {
+        static ULONGLONG last = 0;
+        ULONGLONG now = GetTickCount64();
+        {
+            ReportPacket rep[64]; int n;
+            { std::lock_guard<std::mutex> g(s_enemyLock); n = s_reportN; memcpy(rep, s_reports, n * sizeof(ReportPacket)); s_reportN = 0; }
+            for (int i = 0; i < n; i++)
+            {
+                int32_t cur = (int32_t)CallNative("get-character-health", { rep[i].sid });
+                if (cur <= 0) continue;
+                if (rep[i].flags & kEnemyDead || rep[i].health <= 0) { CallNative("npc-kill", { rep[i].sid }); s_enemyKills++; }
+                else if (rep[i].health < cur) { CallNative("set-object-health", { rep[i].sid, FloatArg((float)rep[i].health) }); s_enemyHeals++; }
+            }
+        }
+        if (now - last < 100) return;
+        last = now;
+        static EnemyPacket pk;
+        pk.h = { kMagic, kVersion, kKindEnemies, ++s_enemySeq, 0, 0 };
+        std::lock_guard<std::mutex> g(s_npcLock);
+        for (int i = 0; i < s_npcCount && pk.h.count < kMaxEnemies; i++)
+        {
+            if (IsCompanionRec(s_npcs[i])) continue;
+            uint64_t o = SlotObj(s_npcs[i].slot);
+            EnemyEntry& e = pk.e[pk.h.count];
+            if (!o || !SafeRead(o + kPosOffset, e.pos, sizeof(e.pos)) || !SafeRead(o + kRotOffset, e.rot, sizeof(e.rot)) || !SaneLocator(e.pos, e.rot)) continue;
+            e.sid = s_npcs[i].sid;
+            int32_t h = (int32_t)CallNative("get-character-health", { e.sid });
+            e.health = (int16_t)max(-1000, min(30000, h));
+            e.flags = h <= 0 ? kEnemyDead : 0; e.pad = 0;
+            pk.h.count++;
+        }
+        SendWorld(&pk, (int)(sizeof(EnemyHeader) + pk.h.count * sizeof(EnemyEntry)));
+        s_enemyPktSent++;
+    }
+
+    // Companion: mirror the host's NPCs; report damage/kills done locally.
+    static void CompanionWorldTick()
+    {
+        EnemyPacket pk;
+        {
+            std::lock_guard<std::mutex> g(s_enemyLock);
+            if (!s_hostEnemiesNew || GetTickCount64() - s_hostEnemiesAt > 1000) return;
+            s_hostEnemiesNew = false;
+            memcpy(&pk, &s_hostEnemies, sizeof(EnemyHeader) + s_hostEnemies.h.count * sizeof(EnemyEntry));
+        }
+        static struct { StringId64 sid; ULONGLONG at; int32_t h; } sentRep[64]; static int nRep = 0;
+        ULONGLONG now = GetTickCount64();
+        std::lock_guard<std::mutex> g(s_npcLock);
+        for (int i = 0; i < pk.h.count; i++)
+        {
+            const EnemyEntry& e = pk.e[i];
+            int idx = -1;
+            for (int j = 0; j < s_npcCount; j++) if (s_npcs[j].sid == e.sid) { idx = j; break; }
+            if (idx < 0 || IsCompanionRec(s_npcs[idx])) continue;
+            uint64_t o = SlotObj(s_npcs[idx].slot);
+            if (!o) continue;
+            int32_t local = (int32_t)CallNative("get-character-health", { e.sid });
+            bool hostDead = (e.flags & kEnemyDead) || e.health <= 0;
+            if (hostDead) { if (local > 0) { CallNative("npc-kill", { e.sid }); s_enemyKills++; } continue; }
+            if (local < e.health)
+            {
+                // We hurt (or killed) it here: tell the host, at most twice a second per NPC.
+                int k = -1;
+                for (int r = 0; r < nRep; r++) if (sentRep[r].sid == e.sid) { k = r; break; }
+                if (k < 0 && nRep < 64) { k = nRep++; sentRep[k] = { e.sid, 0, 0 }; }
+                if (k >= 0 && (now - sentRep[k].at > 500 || sentRep[k].h != local))
+                {
+                    ReportPacket rp{ kMagic, kVersion, kKindReport, ++s_enemySeq, e.sid, local, local <= 0 ? (uint32_t)kEnemyDead : 0u };
+                    SendWorld(&rp, sizeof(rp)); s_reportsSent++;
+                    sentRep[k].at = now; sentRep[k].h = local;
+                }
+                continue;
+            }
+            if (local > e.health) { CallNative("set-object-health", { e.sid, FloatArg((float)e.health) }); s_enemyHeals++; }
+            float cur[3];
+            if (!SafeRead(o + kPosOffset, cur, sizeof(cur))) continue;
+            float dx = e.pos[0] - cur[0], dy = e.pos[1] - cur[1], dz = e.pos[2] - cur[2];
+            if (dx * dx + dy * dy + dz * dz > 3.0f * 3.0f)
+            {
+                SIZE_T w;   // drifted: snap to the host's copy
+                WriteProcessMemory(GetCurrentProcess(), (LPVOID)(o + kPosOffset), e.pos, sizeof(e.pos), &w);
+                WriteProcessMemory(GetCurrentProcess(), (LPVOID)(o + kRotOffset), e.rot, sizeof(e.rot), &w);
+                s_enemyMoves++;
+            }
+        }
+    }
+
+    static void WorldTick()
+    {
+        MergeCensus();
+        if (!s_peerOn || !s_enemySync || !PlayerPtrAddr) return;
+        if (s_roleCompanion) CompanionWorldTick(); else HostWorldTick();
+    }
+
     // Re-finds the companion after level loads / when lost. Runs off the game thread.
     static DWORD WINAPI CompanionWatchThread(LPVOID)
     {
         for (;;)
         {
             Sleep(3000);
-            if ((s_peerOn || s_recMode == 2) && PlayerPtrAddr && !EllieAddr()) s_ellieSlot = FindEllieSlot();
+            // The census usually finds her by name; this vtable sweep is the slow fallback (can take tens of seconds).
+            static ULONGLONG lastSweep = 0;
+            if ((s_peerOn || s_recMode == 2) && PlayerPtrAddr && !EllieAddr() && GetTickCount64() - lastSweep > 30000)
+            {
+                lastSweep = GetTickCount64();
+                if (uint64_t slot = FindEllieSlot()) s_ellieSlot = slot;
+            }
         }
     }
 
@@ -954,6 +1245,9 @@ namespace Coop
         s_respawnDone = true;
     }
 
+    // npcs command: census buffers filled by the control thread, names filled by a game-thread job.
+    static uint64_t* s_censusSlots = nullptr; static int s_censusN = 0; static char (*s_censusNames)[48] = nullptr;
+
     // ---- Game-thread jobs: control commands that must run inside the game loop ----
     static void Handle(const char* cmd, char* reply, size_t replyLen);
     static std::mutex s_jobLock;
@@ -1049,6 +1343,7 @@ namespace Coop
         RunPendingNatives();
         s_ellieCached = EllieAddr();
         s_companionCtl = CompanionDemeanorCtl(s_ellieCached);
+        WorldTick();
         SyncAiGate((s_peerOn || s_recMode == 2) && s_puppetMode == 0);
         if (s_recMode == 1) RecordTick();
         if (s_recMode == 2) { PlayTick(); ApplyRemoteToCompanion(); return; }
@@ -1437,6 +1732,51 @@ namespace Coop
             sprintf_s(reply, replyLen, "devobj=%p onDisc(3ef3)=%u 3f2f=%u 3f3d=%u", obj, f[0], f[1], f[2]);
             return;
         }
+        if (strncmp(cmd, "world", 5) == 0)
+        {
+            // world [on|off] [host|companion]: shared-world (enemy) sync status / switches (role switch is for tests)
+            if (strstr(cmd, " on")) s_enemySync = true;
+            if (strstr(cmd, " off")) s_enemySync = false;
+            if (strstr(cmd, " host")) s_roleCompanion = false;
+            if (strstr(cmd, " companion")) s_roleCompanion = true;
+            int npcs; { std::lock_guard<std::mutex> g(s_npcLock); npcs = s_npcCount; }
+            sprintf_s(reply, replyLen, "world sync=%d role=%s npcs=%d enemyPkts sent=%llu recv=%llu reports sent=%llu recv=%llu kills=%llu heals=%llu moves=%llu",
+                (int)s_enemySync.load(), s_roleCompanion ? "companion" : "host", npcs, (unsigned long long)s_enemyPktSent.load(), (unsigned long long)s_enemyPktRecv.load(),
+                (unsigned long long)s_reportsSent.load(), (unsigned long long)s_reportsRecv.load(), (unsigned long long)s_enemyKills.load(),
+                (unsigned long long)s_enemyHeals.load(), (unsigned long long)s_enemyMoves.load());
+            return;
+        }
+        if (strncmp(cmd, "npcs", 4) == 0)
+        {
+            // npcs: NPC census (slot scan off the game thread, names on the game thread)
+            static uint64_t slots[128]; static int n = 0;
+            ULONGLONG t0 = GetTickCount64();
+            n = ScanNpcSlots(slots, 128);
+            int off = sprintf_s(reply, replyLen, "npcs %d in %llums", n, GetTickCount64() - t0);
+            static char names[128][48];
+            for (auto& nm : names) nm[0] = 0;
+            // Names need the game thread: hand off a job that reads them into names[].
+            s_censusSlots = slots; s_censusN = n; s_censusNames = names;
+            char tmp[64];
+            RunOnGameThread("npcsnames", tmp, sizeof(tmp));
+            for (int i = 0; i < n && (size_t)off + 120 < replyLen; i++)
+            {
+                uint64_t o = SlotObj(slots[i]); float v[3]{};
+                if (o) SafeRead(o + kPosOffset, v, sizeof(v));
+                off += sprintf_s(reply + off, replyLen - off, "\n%llx obj=%llx %-24s %.2f %.2f %.2f", (unsigned long long)slots[i], (unsigned long long)o, names[i], v[0], v[1], v[2]);
+            }
+            return;
+        }
+        if (strncmp(cmd, "gt:npcsnames", 12) == 0)
+        {
+            for (int i = 0; i < s_censusN; i++)
+            {
+                const char* nm = NpcName(SlotObj(s_censusSlots[i]));
+                strncpy_s(s_censusNames[i], 48, nm ? nm : "?", _TRUNCATE);
+            }
+            strcpy_s(reply, replyLen, "ok");
+            return;
+        }
         if (strncmp(cmd, "dem", 3) == 0)
         {
             if (!RunOnGameThread(cmd, reply, replyLen)) strcpy_s(reply, replyLen, "err game thread did not run the job");
@@ -1817,6 +2157,9 @@ namespace Coop
         LOG(L"Coop: AI gate slot %d\n", GateSet(kNpcUpdateRva, 0, 0, false));
         LOG(L"Coop: Buddy::Init hook %s\n", InstallBuddyInitHook() ? L"ok" : L"FAILED");
         LOG(L"Coop: SetDemeanor hook %s\n", InstallSetDemeanorHook() ? L"ok" : L"FAILED");
+        s_roleCompanion = s_autoBecome;
+        s_enemySync = GetPrivateProfileIntW(L"Coop", L"EnemySync", 1, ini) != 0;
+        if (HANDLE census = CreateThread(nullptr, 0, CensusThread, nullptr, 0, nullptr)) SetThreadPriority(census, THREAD_PRIORITY_BELOW_NORMAL);
         HANDLE watch = CreateThread(nullptr, 0, CompanionWatchThread, nullptr, 0, nullptr);
         if (watch) SetThreadPriority(watch, THREAD_PRIORITY_BELOW_NORMAL);
         LOG(L"Coop: control server on 127.0.0.1:%u\n", kControlPort);

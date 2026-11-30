@@ -27,7 +27,7 @@ while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
     $off = $i * 36
     $pkt = New-Object byte[] 100
     [BitConverter]::GetBytes([uint32]0x4F434C54).CopyTo($pkt, 0)
-    [BitConverter]::GetBytes([uint16]4).CopyTo($pkt, 4)
+    [BitConverter]::GetBytes([uint16]5).CopyTo($pkt, 4)
     [BitConverter]::GetBytes([uint16]1).CopyTo($pkt, 6)
     $seq++; [BitConverter]::GetBytes([uint32]$seq).CopyTo($pkt, 8)
     [Array]::Copy($bytes, $off + 4, $pkt, 12, 32)          # pos(3) rot(4) flags(1)
