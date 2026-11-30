@@ -15,8 +15,9 @@ if (-not $NoCopy) {
 try { Start-Process "$G\launcher.exe" -WorkingDirectory $G -ErrorAction Stop } catch { throw "game launch failed (UAC prompt declined?): $($_.Exception.Message)" }
 $ctl = Join-Path $PSScriptRoot 'coopctl.ps1'
 $t0 = Get-Date
-do { Start-Sleep 2; $r = & $ctl ping -TimeoutMs 500 } until ($r -eq 'pong' -or ((Get-Date) - $t0).TotalSeconds -gt 90)
-Start-Sleep $WaitSec
+$dismiss = Join-Path $PSScriptRoot 'dismiss-dialogs.ps1'   # "safe mode?" prompt after a crash blocks startup
+do { Start-Sleep 2; & $dismiss | Out-Null; $r = & $ctl ping -TimeoutMs 500 } until ($r -eq 'pong' -or ((Get-Date) - $t0).TotalSeconds -gt 90)
+for ($i = 0; $i -lt $WaitSec; $i += 2) { Start-Sleep 2; & $dismiss | Out-Null }
 "game up: $r"
 
 

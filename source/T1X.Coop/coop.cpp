@@ -1393,6 +1393,15 @@ namespace Coop
                     if (sscanf_s(v, "%f,%f,%f", &L[12], &L[13], &L[14]) != 3) { strcpy_s(reply, replyLen, "err bad point"); return; }
                     argv[argc++] = (uint64_t)L; break;
                 }
+                case 'v':
+                {
+                    // v:<x>,<y>,<z>: pointer to a Point/Vector (float4, w = 1)
+                    if (nloc >= 4) { strcpy_s(reply, replyLen, "err too many points"); return; }
+                    float* L = locators[nloc++];
+                    memset(L, 0, sizeof(locators[0])); L[3] = 1.0f;
+                    if (sscanf_s(v, "%f,%f,%f", &L[0], &L[1], &L[2]) != 3) { strcpy_s(reply, replyLen, "err bad vector"); return; }
+                    argv[argc++] = (uint64_t)L; break;
+                }
                 default: strcpy_s(reply, replyLen, "err bad arg type"); return;
                 }
             }
@@ -1401,7 +1410,10 @@ namespace Coop
             using Native_t = void (*)(uint64_t*, uint32_t, uint64_t*);
             uint64_t ret = 0;
             ((Native_t)fn)(&ret, (uint32_t)argc, argv);
-            sprintf_s(reply, replyLen, "%s(%d args) -> %llx", name, argc, (unsigned long long)ret);
+            int off = sprintf_s(reply, replyLen, "%s(%d args) -> %llx", name, argc, (unsigned long long)ret);
+            float f[20];
+            if (ret > 0x10000000 && SafeRead(ret, f, sizeof(f)))   // pointer result (vector, bound frame): show it as floats
+                for (int i = 0; i < 20 && off > 0 && (size_t)off + 16 < replyLen; i++) off += sprintf_s(reply + off, replyLen - off, " %.3g", f[i]);
             return;
         }
         if (strncmp(cmd, "devflags", 8) == 0)
