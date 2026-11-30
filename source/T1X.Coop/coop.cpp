@@ -983,6 +983,9 @@ namespace Coop
     struct PadPacket { EnemyHeader h; float camYaw; uint8_t pad[kPadBytes]; };
 #pragma pack(pop)
     constexpr uint16_t kKindPad = 4;
+    constexpr size_t kPadButtonsOffset = 0x528;    // button bitmask: L1 0x100, L2 0x200, R1 0x1000, R2 0x2000
+    constexpr uint64_t kPadAimFireBits = 0x200 | 0x2000;
+    static std::atomic<bool> s_stripAim{true};
     constexpr uint64_t kActivePadRva = 0x81e6f10;   // processed state of the active input device (pad or keyboard)
     static std::mutex s_remotePadLock;
     static PadPacket s_remotePad{}; static ULONGLONG s_remotePadAt = 0;
@@ -1329,6 +1332,10 @@ namespace Coop
     static std::atomic<bool> s_keepOldPlayer{false};   // next respawn keeps the current player object alive
     static std::atomic<uint64_t> s_secondPlayer{0};    // the player object left behind by that respawn
     static std::atomic<uint32_t> s_p2Id{0};            // its process id (+0x98): survives relocation
+    static std::atomic<uint32_t> s_p1Id{0};            // player-1 spawn: id of the local (original) Player
+    // Experiment, off: patches TrySpawnPlayerAtContinue's edx to 1, but that path needs a DC::Continue (not a locator) and the
+    // research guess that edx is the player index did not hold (param_8 indexes the per-character checkpoint slot).
+    static std::atomic<bool> s_spawnAsPlayer1{false};
 
     static void RunPendingNatives()
     {
@@ -1353,20 +1360,52 @@ namespace Coop
         uint8_t* killCall = (uint8_t*)GetModuleHandleW(nullptr) + 0x19dc172;
         uint8_t saved[5]{}; bool patched = false;
         uint64_t oldPlayer = PlayerPtrAddr;
+        // Player index 1: spawn-player calls TrySpawnPlayerAtContinue(index=0, …) (xor edx,edx at rva 0x19dc245) when it
+        // gets a locator. The 14 bytes from rva 0x19dc239 are rewritten to the same stores with edx = 1:
+        //   xor r9d,r9d | mov [rsp+0x20],r9 | mov r8,rbx | push 1; pop rdx
+        // so the new Player is player 1 and the original stays player 0 (camera, HUD, scripts).
+        uint8_t* idxSite = (uint8_t*)GetModuleHandleW(nullptr) + 0x19dc239;
+        static const uint8_t idxOrig[14] = { 0x45, 0x33, 0xc9, 0x48, 0x83, 0x64, 0x24, 0x20, 0x00, 0x4c, 0x8b, 0xc3, 0x33, 0xd2 };
+        static const uint8_t idxNew[14] = { 0x45, 0x33, 0xc9, 0x4c, 0x89, 0x4c, 0x24, 0x20, 0x4c, 0x8b, 0xc3, 0x6a, 0x01, 0x5a };
+        bool asPlayer1 = false;
+        alignas(16) static float spawnBf[20];
+        uint64_t argv[2] = { 0, 0 };
         if (s_keepOldPlayer.exchange(false) && SafeRead((uint64_t)killCall, saved, 5) && saved[0] == 0xE8)
         {
             static const uint8_t nops[5] = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
             SIZE_T w; patched = WriteProcessMemory(GetCurrentProcess(), killCall, nops, 5, &w) != 0;
             FlushInstructionCache(GetCurrentProcess(), killCall, 5);
+            uint8_t cur[14]{};
+            float here[3];
+            if (patched && s_spawnAsPlayer1 && SafeRead((uint64_t)idxSite, cur, 14) && memcmp(cur, idxOrig, 14) == 0 && ReadPlayerPos(here))
+            {
+                // The locator path needs a BoundFrame: spawn next to the current player.
+                memset(spawnBf, 0, sizeof(spawnBf));
+                ((uint32_t*)spawnBf)[0] = ((uint32_t*)spawnBf)[1] = 0x7fcccccc;
+                spawnBf[11] = 1.0f; spawnBf[12] = here[0] + 1.0f; spawnBf[13] = here[1]; spawnBf[14] = here[2]; spawnBf[19] = 1.0f;
+                argv[0] = (uint64_t)spawnBf;
+                asPlayer1 = WriteProcessMemory(GetCurrentProcess(), idxSite, idxNew, 14, &w) != 0;
+                FlushInstructionCache(GetCurrentProcess(), idxSite, 14);
+            }
         }
-        ((SpawnPlayer_t)fn)(&ret, 2, &arg1, &arg2);
+        (void)arg1;
+        ((SpawnPlayer_t)fn)(&ret, 2, argv, &arg2);
+        if (asPlayer1)
+        {
+            SIZE_T w; WriteProcessMemory(GetCurrentProcess(), idxSite, idxOrig, 14, &w);
+            FlushInstructionCache(GetCurrentProcess(), idxSite, 14);
+        }
         if (patched)
         {
             SIZE_T w; WriteProcessMemory(GetCurrentProcess(), killCall, saved, 5, &w);
             FlushInstructionCache(GetCurrentProcess(), killCall, 5);
             s_secondPlayer = oldPlayer;
             uint32_t oldId = 0;
-            if (SafeRead(oldPlayer + 0x98, &oldId, 4)) s_p2Id = oldId;
+            SafeRead(oldPlayer + 0x98, &oldId, 4);
+            // Player-1 spawn: the original stays local and the new object is the second Joel (its id is learned in the
+            // per-frame Player hook). Legacy spawn: the original object is the second Joel.
+            if (asPlayer1) { s_p1Id = oldId; s_p2Id = 0; }
+            else { s_p1Id = 0; s_p2Id = oldId; }
         }
         sprintf_s(s_lastNativeResult, "spawn-player look=%s ret=%llx keptOld=%d old=%llx", look[0] ? look : "(default)", (unsigned long long)ret, (int)patched, (unsigned long long)oldPlayer);
         s_respawnDone = true;
@@ -1414,6 +1453,7 @@ namespace Coop
     static uint64_t PlayerTickHook(uint64_t self, uint64_t a, uint64_t b, uint64_t c)
     {
         uint32_t id = 0;
+        if (s_splitInput && self && s_p1Id && !s_p2Id && SafeRead(self + 0x98, &id, 4) && id != s_p1Id) s_p2Id = id;   // learn the new Joel
         if (s_splitInput && self && s_p2Id && SafeRead(self + 0x98, &id, 4))
         {
             bool isP2 = id == s_p2Id;
@@ -1829,6 +1869,9 @@ namespace Coop
             if (s_remotePadAt && GetTickCount64() - s_remotePadAt < 250)
             {
                 memcpy(s_p2Pad, s_remotePad.pad, sizeof(s_p2Pad));
+                // shortcut: no aim/fire on the second Joel yet (his aim drags him and zooms the local camera); the partner's
+                // shots already count through the shared world. Clear L2/R2 (Pad+0x528 bits 0x200/0x2000) until aim is solved.
+                if (s_stripAim) *(uint64_t*)(s_p2Pad + kPadButtonsOffset) &= ~kPadAimFireBits;
                 // stick = R(yaw) * world (calibrated by the steering test), so remote -> local is R(local - remote)
                 RotateLeftStick(s_p2Pad, s_localCamYaw - s_remotePad.camYaw);
                 s_p2PadLive = true;
@@ -2457,8 +2500,10 @@ namespace Coop
             {
                 char look[64]{};
                 sscanf_s(cmd + 7, "%63s", look, (unsigned)sizeof(look));
+                if (strcmp(look, "idx1") == 0) look[0] = 0;   // become2 idx1: player-index experiment (no look)
                 for (char* c = look; *c; c++) if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_') { strcpy_s(reply, replyLen, "err bad look id"); return; }
                 { std::lock_guard<std::mutex> g(s_pendingLock); strcpy_s(s_pendingLook, look); }
+                s_spawnAsPlayer1 = strstr(cmd, "idx1") != nullptr;
                 s_keepOldPlayer = true; s_pendingRespawn = true; s_autoJoel2Done = true;
             }
             uint64_t p2 = s_secondPlayer, vt = 0; float v[3]{};
@@ -2675,9 +2720,12 @@ namespace Coop
         if (strncmp(cmd, "findnear", 8) == 0)
         {
             // findnear <radius>: actor-heap objects (vtable in the exe, float3 at +0x1b0) within radius of the player.
-            float radius = (float)atof(cmd + 8);
+            // findnear <radius> [x y z]: around the player, or around a given point
+            float radius = 0, at[3]{};
+            int got = sscanf_s(cmd + 8, "%f %f %f %f", &radius, &at[0], &at[1], &at[2]);
             NearScan s{};
-            if (radius <= 0 || !ReadPlayerPos(s.me)) { strcpy_s(reply, replyLen, "err need radius and player"); return; }
+            if (got == 4) memcpy(s.me, at, sizeof(at));
+            if (radius <= 0 || (got != 4 && !ReadPlayerPos(s.me))) { strcpy_s(reply, replyLen, "err need radius and player"); return; }
             auto exe = (uint8_t*)GetModuleHandleW(nullptr);
             auto nt = (IMAGE_NT_HEADERS*)(exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
             static uint64_t objs[400], vts[400];
