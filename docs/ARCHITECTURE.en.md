@@ -83,6 +83,14 @@ Commands: `world [on|off] [host|companion] [follow|nofollow] [death|nodeath]`. T
 - **Follow the host:** if the companion stays 15 s in a different section than the host, it finds the host's task node and calls `task-play-debug!`.
 - **Shared death:** the state packet carries `bit1 = dead`. When the partner goes down, the other side calls `RestartCheckpointInternal(0,0)` (works unpaused).
 - After triggering a reload the mod stays 10 s without natives or NPC writes, until a new player object exists.
+## Two Joels (real second player) — experimental
+
+Idea: instead of an NPC, the partner drives a **second real Player object**.
+
+- **Spawn:** `spawn-player` kills the current player (call at RVA `0x19dc172`) before creating the new one; the mod skips that call during the spawn (`become2`). Both Players stay alive and animated, unpaused. The player's process record moves to the new object; the old one becomes the second Joel (identified by its id at `+0x98`, which survives relocation).
+- **Separate input:** XInput goes through `ProcessPad(device, Pad)` (RVA `0x21fc748`); `JoypadInput_XInput::Update` (RVA `0x21fc45c`) picks the active device and the backend processes it into `PA` (RVA `0x81e6f10`, 0x540 bytes). `UpdateJoypad(joy, pad, idx)` (RVA `0x2026478`) feeds the joypads at `J+0x540+k*0x2430` (`J = [RVA 0x6426188]`). Each Player picks its joypad through the int at `Player+0x554c` (2 = gameplay). The mod processes pad 1 into a private buffer, feeds joypad `k=4` from it and points the second Joel at `k=4` (per-frame Player hook, slot `0x80`, RVA `0x180aca0`). Verified: each pad moves only its own Joel; crouch is separate.
+- **Network:** packet `kind 4` = the active device's `PA` (controller **or** keyboard) + camera yaw. The receiver rotates the left stick into its own camera frame, feeds the second Joel's joypad and snaps him to the partner's real position when he drifts over 2 m. `SecondPlayer = joel` in the `.ini` spawns the second Joel ~8 s after each load. Test: `tools/fakejoel.ps1` records the game's packets and plays them back as the partner — the second Joel replays the path.
+- **Open:** when the second Joel aims (LT) the local camera zooms and he can be pulled ~30 m. There are 2 camera managers (handles at RVA `0x471d6e8`) picked by `GameInfo::GetPlayerIndex` (vfunc `0xd0`); the mod already hooks it (`split cam 1|2`, off by default) but that does not fix it yet. Swapping the player record between the objects crashes.
 ## Script natives
 
 `ScriptManager_LookupClass(SID(name), 0)` returns an entry whose `+8` is a native `void fn(uint64_t* ret, uint32_t argc, uint64_t* argv)`. Arguments are 8-byte slots: SIDs (`StringId64`), integers, floats in the low 32 bits, or pointers. Useful ones found so far:

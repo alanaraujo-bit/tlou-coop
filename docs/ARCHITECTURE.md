@@ -84,6 +84,14 @@ Comandos: `world [on|off] [host|companion] [follow|nofollow] [death|nodeath]`. F
 - **Seguir o host:** se o companion fica 15 s num trecho diferente do host, acha o nó do trecho do host e chama `task-play-debug!`.
 - **Morte compartilhada:** o pacote de estado leva a flag `bit1 = morto`. Quando o parceiro cai, o outro chama `RestartCheckpointInternal(0,0)` (funciona sem pausa).
 - Depois de disparar um recarregamento, o mod fica 10 s sem chamar nativas nem mexer em NPCs, até existir um jogador novo.
+## Dois Joels (segundo jogador real) — experimental
+
+Ideia: em vez de uma NPC, o parceiro controla um **segundo objeto Player** de verdade.
+
+- **Criar:** `spawn-player` mata o jogador atual (chamada em RVA `0x19dc172`) antes de criar o novo; o mod pula essa chamada durante o spawn (`become2`). Os dois Players ficam vivos e animados, sem pausa. O registro de processo do jogador passa para o objeto novo; o antigo vira o segundo Joel (identificado pelo id em `+0x98`, que sobrevive à realocação).
+- **Entrada separada:** o XInput passa por `ProcessPad(dispositivo, Pad)` (RVA `0x21fc748`); `JoypadInput_XInput::Update` (RVA `0x21fc45c`) elege o dispositivo ativo e o backend processa ele no `PA` (RVA `0x81e6f10`, 0x540 bytes). `UpdateJoypad(joy, pad, idx)` (RVA `0x2026478`) alimenta os joypads em `J+0x540+k*0x2430` (`J = [RVA 0x6426188]`). Cada Player escolhe o joypad pelo inteiro em `Player+0x554c` (2 = jogabilidade). O mod processa o controle 1 num buffer próprio, alimenta o joypad `k=4` com ele e aponta o segundo Joel para `k=4` (hook por quadro do Player, slot `0x80`, RVA `0x180aca0`). Verificado: cada controle move só o seu Joel; agachar separado.
+- **Rede:** pacote `kind 4` = `PA` do dispositivo ativo (controle **ou** teclado) + yaw da câmera. Quem recebe gira o analógico esquerdo para o próprio referencial de câmera, alimenta o joypad do segundo Joel e corrige a posição dele pela posição real do parceiro se derivar mais de 2 m. `SecondPlayer = joel` no `.ini` cria o segundo Joel ~8 s depois de cada carregamento. Teste: `tools/fakejoel.ps1` grava os pacotes do jogo e devolve como parceiro — o segundo Joel refaz o trajeto.
+- **Em aberto:** quando o segundo Joel mira (LT), a câmera local dá zoom e ele pode ser puxado ~30 m. Há 2 gerenciadores de câmera (handles em RVA `0x471d6e8`) escolhidos por `GameInfo::GetPlayerIndex` (vfunc `0xd0`); o mod já intercepta isso (`split cam 1|2`, desligado por padrão) mas ainda não resolve. Trocar o registro do jogador entre os objetos crasha.
 ## Nativas de script
 
 `ScriptManager_LookupClass(SID(nome), 0)` devolve uma entrada cujo `+8` é uma nativa `void fn(uint64_t* ret, uint32_t argc, uint64_t* argv)`. Os argumentos são slots de 8 bytes: SIDs (`StringId64`), inteiros, floats nos 32 bits baixos, ou ponteiros. As úteis encontradas até agora:

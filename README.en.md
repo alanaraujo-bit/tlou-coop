@@ -99,6 +99,7 @@ The full technical story is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.en.md)
 | Crouch | ✅ Done | — |
 | **Aim / shoot on the puppet** | 🟡 Partial | Damage the companion deals already counts on the host (shared world). The Ellie NPC still won't draw her gun outside combat. |
 | Joel's model on the companion PC | 🔴 Blocked | The female companion can't take Joel's model; needs a male companion archetype spawned in the level. |
+| **Two Joels** (partner drives a real second Joel) | 🟡 Experimental | Spawn, separate controls and networking work; the second Joel's aim/camera is still open. |
 | Shared enemies, deaths, checkpoints | 🟡 v1 | Enemy health, death and position + shared deaths. Missing: identical attack animations, items and doors. |
 | Chapters with Tess, Bill, Henry… | 🟡 Partial | The puppet already uses the chapter's buddy (tested with Tess: walks and crouches). The companion still plays with Ellie's look. |
 | Follow the host's section automatically | ✅ Done | Test in chapters with long cutscenes. |
