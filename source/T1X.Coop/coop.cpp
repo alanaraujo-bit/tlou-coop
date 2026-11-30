@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include <winsock2.h>
+#include <windows.h>
+#include <tlhelp32.h>
 #include <ws2tcpip.h>
 #include <atomic>
 #include <mutex>
@@ -1324,6 +1326,65 @@ namespace Coop
         s_respawnDone = true;
     }
 
+    // ---- Research: hardware read breakpoint on the game thread, recording who touches an address ----
+    static std::atomic<DWORD> s_gameThreadId{0};
+    struct BpHit { uint64_t rip; uint64_t ret[12]; uint32_t count; uint64_t rcx; };
+    static BpHit s_bpHits[64]; static std::atomic<int> s_bpN{0};
+    static std::atomic<bool> s_bpArmed{false};
+    static LONG CALLBACK BpVeh(EXCEPTION_POINTERS* ep)
+    {
+        if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(ep->ContextRecord->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
+        ep->ContextRecord->Dr6 = 0;
+        if (!s_bpArmed) { ep->ContextRecord->Dr7 &= ~3ull; return EXCEPTION_CONTINUE_EXECUTION; }
+        uint64_t rip = ep->ContextRecord->Rip, lo = (uint64_t)GetModuleHandleW(nullptr);
+        int n = s_bpN;
+        for (int i = 0; i < n; i++) if (s_bpHits[i].rip == rip) { s_bpHits[i].count++; return EXCEPTION_CONTINUE_EXECUTION; }
+        if (n >= 64) return EXCEPTION_CONTINUE_EXECUTION;
+        BpHit h{ rip, {}, 1, 0 };
+        // Call chain by real unwinding (x64 unwind data); also records rcx at the faulting frame.
+        CONTEXT c = *ep->ContextRecord; int k = 0;
+        h.rcx = c.Rcx;
+        for (int depth = 0; depth < 32 && k < 12; depth++)
+        {
+            DWORD64 imageBase = 0;
+            PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(c.Rip, &imageBase, nullptr);
+            if (!rf) { uint64_t r = 0; if (!SafeRead(c.Rsp, &r, 8)) break; c.Rip = r; c.Rsp += 8; }
+            else { void* hd = nullptr; DWORD64 ef = 0; RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, c.Rip, rf, &c, &hd, &ef, nullptr); }
+            if (!c.Rip) break;
+            if (c.Rip > lo && c.Rip < lo + 0x8000000) h.ret[k++] = c.Rip - lo;
+        }
+        h.rip = rip; s_bpHits[n] = h; s_bpN = n + 1;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // Sets/clears DR0 (read/write, 4 bytes) on the game thread. Runs on the control thread.
+    static bool SetGameThreadBp(uint64_t addr)
+    {
+        static void* veh = nullptr;
+        if (!veh) veh = AddVectoredExceptionHandler(1, BpVeh);
+        // Every thread but this one: engine work (player update included) can run on job worker threads.
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) return false;
+        THREADENTRY32 te{ sizeof(te) };
+        int set = 0;
+        for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te))
+        {
+            if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == GetCurrentThreadId()) continue;
+            HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
+            if (!t) continue;
+            SuspendThread(t);
+            CONTEXT ctx{}; ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(t, &ctx))
+            {
+                ctx.Dr0 = addr;
+                ctx.Dr7 = addr ? ((ctx.Dr7 & ~0xF0003ull) | 1ull | (3ull << 16) | (3ull << 18)) : (ctx.Dr7 & ~3ull);
+                if (SetThreadContext(t, &ctx)) set++;
+            }
+            ResumeThread(t); CloseHandle(t);
+        }
+        CloseHandle(snap);
+        return set > 0;
+    }
+
     // npcs command: census buffers filled by the control thread, names filled by a game-thread job.
     static uint64_t* s_censusSlots = nullptr; static int s_censusN = 0; static char (*s_censusNames)[48] = nullptr;
 
@@ -1476,6 +1537,7 @@ namespace Coop
     // Called from the game's per-frame XInput poll (game main thread).
     static void Tick()
     {
+        s_gameThreadId = GetCurrentThreadId();
         SampleLocalHealth();
         UpdateStatusLine();
         RunGameThreadJob();
@@ -1872,6 +1934,25 @@ namespace Coop
             uint8_t f[4]{};
             if (obj) { SafeRead((uint64_t)obj + 0x3ef3, &f[0], 1); SafeRead((uint64_t)obj + 0x3f2f, &f[1], 1); SafeRead((uint64_t)obj + 0x3f3d, &f[2], 1); }
             sprintf_s(reply, replyLen, "devobj=%p onDisc(3ef3)=%u 3f2f=%u 3f3d=%u", obj, f[0], f[1], f[2]);
+            return;
+        }
+        if (strncmp(cmd, "hwbp", 4) == 0)
+        {
+            // hwbp <addr> <ms>: read/write breakpoint on the game thread for ms, then list code that touched addr
+            unsigned long long a = 0; unsigned ms = 0;
+            if (sscanf_s(cmd + 4, "%llx %u", &a, &ms) != 2 || !a || ms > 10000 || !s_gameThreadId) { strcpy_s(reply, replyLen, "err usage: hwbp <addr> <ms<=10000> (in game)"); return; }
+            s_bpN = 0; s_bpArmed = true;
+            if (!SetGameThreadBp(a)) { s_bpArmed = false; strcpy_s(reply, replyLen, "err set context"); return; }
+            Sleep(ms);
+            s_bpArmed = false;
+            SetGameThreadBp(0);
+            int n = s_bpN, off = sprintf_s(reply, replyLen, "hwbp %llx hits=%d (rva count | stack rvas)", a, n);
+            uint64_t lo = (uint64_t)GetModuleHandleW(nullptr);
+            for (int i = 0; i < n && (size_t)off + 160 < replyLen; i++)
+            {
+                off += sprintf_s(reply + off, replyLen - off, "\n%llx x%u |", (unsigned long long)(s_bpHits[i].rip - lo), s_bpHits[i].count);
+                for (int k = 0; k < 12 && s_bpHits[i].ret[k]; k++) off += sprintf_s(reply + off, replyLen - off, " %llx", (unsigned long long)s_bpHits[i].ret[k]);
+            }
             return;
         }
         if (strncmp(cmd, "taskfind", 8) == 0)
