@@ -1281,6 +1281,9 @@ namespace Coop
         }
     }
 
+    static std::atomic<bool> s_keepOldPlayer{false};   // next respawn keeps the current player object alive
+    static std::atomic<uint64_t> s_secondPlayer{0};    // the player object left behind by that respawn
+
     static void RunPendingNatives()
     {
         RunBecomeSequence();
@@ -1299,8 +1302,25 @@ namespace Coop
         if (!entry || !SafeRead(entry + 8, &fn, 8) || !fn) { strcpy_s(s_lastNativeResult, "err spawn-player not found"); return; }
         using SpawnPlayer_t = void (*)(uint64_t*, uint32_t, uint64_t*, uint32_t*);
         uint64_t ret = 0, arg1 = 0; uint32_t arg2 = 0;
+        // Experiment "second player": spawn-player kills the current player (call at rva 0x19dc172) before
+        // spawning the new one. Skipping that call keeps the old player object alive next to the new one.
+        uint8_t* killCall = (uint8_t*)GetModuleHandleW(nullptr) + 0x19dc172;
+        uint8_t saved[5]{}; bool patched = false;
+        uint64_t oldPlayer = PlayerPtrAddr;
+        if (s_keepOldPlayer.exchange(false) && SafeRead((uint64_t)killCall, saved, 5) && saved[0] == 0xE8)
+        {
+            static const uint8_t nops[5] = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
+            SIZE_T w; patched = WriteProcessMemory(GetCurrentProcess(), killCall, nops, 5, &w) != 0;
+            FlushInstructionCache(GetCurrentProcess(), killCall, 5);
+        }
         ((SpawnPlayer_t)fn)(&ret, 2, &arg1, &arg2);
-        sprintf_s(s_lastNativeResult, "spawn-player look=%s ret=%llx", look[0] ? look : "(default)", (unsigned long long)ret);
+        if (patched)
+        {
+            SIZE_T w; WriteProcessMemory(GetCurrentProcess(), killCall, saved, 5, &w);
+            FlushInstructionCache(GetCurrentProcess(), killCall, 5);
+            s_secondPlayer = oldPlayer;
+        }
+        sprintf_s(s_lastNativeResult, "spawn-player look=%s ret=%llx keptOld=%d old=%llx", look[0] ? look : "(default)", (unsigned long long)ret, (int)patched, (unsigned long long)oldPlayer);
         s_respawnDone = true;
     }
 
@@ -1961,6 +1981,23 @@ namespace Coop
             if (s_seqState != 0) { strcpy_s(reply, replyLen, "busy"); return; }
             StartBecomeEllie();
             strcpy_s(reply, replyLen, "pausing, loading ellie packages, respawn, unpause (~10 s)");
+            return;
+        }
+        if (strncmp(cmd, "become2", 7) == 0 || strncmp(cmd, "p2", 2) == 0)
+        {
+            // become2 [look]: respawn the player but keep the old one alive (second-player experiment). p2: status
+            if (cmd[0] == 'b')
+            {
+                char look[64]{};
+                sscanf_s(cmd + 7, "%63s", look, (unsigned)sizeof(look));
+                for (char* c = look; *c; c++) if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_') { strcpy_s(reply, replyLen, "err bad look id"); return; }
+                { std::lock_guard<std::mutex> g(s_pendingLock); strcpy_s(s_pendingLook, look); }
+                s_keepOldPlayer = true; s_pendingRespawn = true;
+            }
+            uint64_t p2 = s_secondPlayer, vt = 0; float v[3]{};
+            bool ok = p2 && SafeRead(p2, &vt, 8) && SafeRead(p2 + kPosOffset, v, sizeof(v));
+            sprintf_s(reply, replyLen, "p2=%llx ok=%d vt=%llx pos=%.2f %.2f %.2f player=%llx last: %s", (unsigned long long)p2, (int)ok,
+                (unsigned long long)(vt ? vt - (uint64_t)GetModuleHandleW(nullptr) : 0), v[0], v[1], v[2], (unsigned long long)PlayerPtrAddr, s_lastNativeResult);
             return;
         }
         if (strncmp(cmd, "become", 6) == 0)
