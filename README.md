@@ -100,7 +100,7 @@ A história técnica completa está em **[docs/ARCHITECTURE.md](docs/ARCHITECTUR
 | **Mirar / atirar no fantoche** | 🟡 Parcial | O dano que o companion causa já vale no host (via mundo compartilhado). A Ellie NPC ainda não saca a arma fora de combate. |
 | Modelo do Joel no PC do companion | 🔴 Bloqueado | A companheira feminina não aceita o modelo do Joel; precisa de um arquétipo masculino na fase. |
 | Inimigos, mortes e checkpoints compartilhados | 🟡 v1 | Vida, morte e posição dos inimigos + morte compartilhada. Falta: animações de ataque idênticas, itens e portas. |
-| Capítulos com Tess, Bill, Henry… | ⚪ Planejado | Generalizar o rastreio da companhia além da Ellie. |
+| Capítulos com Tess, Bill, Henry… | 🟡 Parcial | O fantoche já usa a companhia do capítulo (testado com a Tess: anda e agacha). O companion ainda joga com o visual da Ellie. |
 | Seguir o trecho do host sozinho | ✅ Pronto | Testar em capítulos com cutscenes longas. |
 
 Quer pegar um desses? Veja o **[CONTRIBUTING.md](CONTRIBUTING.md)**.
