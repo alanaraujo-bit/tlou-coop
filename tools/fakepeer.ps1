@@ -33,6 +33,7 @@ while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
     [Array]::Copy($bytes, $off + 4, $pkt, 12, 32)          # pos(3) rot(4) flags(1)
     if ($Static) { $sp = $Static -split ','; for ($k = 0; $k -lt 3; $k++) { [BitConverter]::GetBytes([single][double]::Parse($sp[$k], [Globalization.CultureInfo]::InvariantCulture)).CopyTo($pkt, 12 + 4 * $k) } }
     if ($Crouch) { $pkt[40] = $pkt[40] -bor 1 }
+    if ($Health -le 0) { $pkt[40] = $pkt[40] -bor 2 }   # dead flag
     $name = if ($Task) { $Task } else { $partnerTask }
     $nb = [Text.Encoding]::ASCII.GetBytes($name); [Array]::Copy($nb, 0, $pkt, 44, [Math]::Min(47, $nb.Length))
     [BitConverter]::GetBytes([int32]$Health).CopyTo($pkt, 92)

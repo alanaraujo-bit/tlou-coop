@@ -589,7 +589,7 @@ namespace Coop
 
 #pragma pack(push, 1)
     struct StatePacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; float pos[3]; float rot[4]; uint32_t flags; char task[48]; int32_t health; };
-    constexpr uint32_t kFlagCrouched = 1;
+    constexpr uint32_t kFlagCrouched = 1, kFlagDead = 2;
     constexpr uint64_t kCrouchedOffset = 0x4a38;    // Player: 1 while crouched (build 3817329)
 #pragma pack(pop)
 
@@ -672,6 +672,7 @@ namespace Coop
         pk.task[sizeof(pk.task) - 1] = 0;
         uint8_t crouched = 0;
         if (PlayerPtrAddr && SafeRead(PlayerPtrAddr + kCrouchedOffset, &crouched, 1) && crouched == 1) pk.flags |= kFlagCrouched;
+        if (s_localHealth <= 0) pk.flags |= kFlagDead;
         if (!PlayerPtrAddr || !SafeRead(PlayerPtrAddr + kPosOffset, pk.pos, sizeof(pk.pos)) ||
             !SafeRead(PlayerPtrAddr + kRotOffset, pk.rot, sizeof(pk.rot)) || !SaneLocator(pk.pos, pk.rot)) return;
         if (sendto(s_peerSock, (const char*)&pk, sizeof(pk), 0, (sockaddr*)&s_peerAddr, sizeof(s_peerAddr)) == sizeof(pk)) s_sent++;
@@ -813,6 +814,50 @@ namespace Coop
         SIZE_T w;
         WriteProcessMemory(GetCurrentProcess(), (LPVOID)(e + kPosOffset), p, sizeof(p), &w);
         WriteProcessMemory(GetCurrentProcess(), (LPVOID)(e + kRotOffset), r.rot, sizeof(r.rot), &w);
+    }
+
+    // ---- Task lookup: the task manager (rva 0x471ce10) hashes modules; module [[+8]] -> sorted table
+    // {count, keys*, values*} of groups; group [+0x28] -> same table of task nodes; node +0x28 = task symbol.
+    struct SidTable { uint32_t count; uint32_t pad; uint64_t keys; uint64_t vals; };
+    static uint64_t s_taskGroupNodes[4096]; static uint32_t s_taskGroupN = 0;   // siblings of the last node found
+    static bool FindTaskNode(uint64_t want, uint64_t* outA, uint64_t* outB, uint64_t* outNode, int* seen)
+    {
+        uint64_t mgr = (uint64_t)GetModuleHandleW(nullptr) + 0x471ce10, buckets = 0, end = 0;
+        uint32_t nb = 0;
+        if (!SafeRead(mgr + 0x18, &buckets, 8) || !SafeRead(mgr + 0x98, &end, 8) || !SafeRead(mgr + 0xa8, &nb, 4) || nb > 100000) return false;
+        static uint64_t keys[4096], vals[4096], gkeys[4096], gvals[4096];
+        for (uint32_t bi = 0; bi < nb; bi++)
+        {
+            uint64_t e = 0;
+            if (!SafeRead(buckets + bi * 8ull, &e, 8)) continue;
+            for (int chain = 0; e && chain < 64; chain++)
+            {
+                uint64_t module = 0, next = 0, tp = 0;
+                SafeRead(e, &next, 8); SafeRead(e + 0x18, &module, 8);
+                SidTable t{};
+                if (module && SafeRead(module + 8, &tp, 8) && SafeRead(tp, &tp, 8) && SafeRead(tp, &t, sizeof(t)) && t.count && t.count <= 4096 &&
+                    SafeRead(t.keys, keys, t.count * 8ull) && SafeRead(t.vals, vals, t.count * 8ull))
+                    for (uint32_t i = 0; i < t.count; i++)
+                    {
+                        uint64_t gp = 0; SidTable g{};
+                        if (!SafeRead(vals[i] + 0x28, &gp, 8) || !SafeRead(gp, &g, sizeof(g)) || !g.count || g.count > 4096) continue;
+                        if (!SafeRead(g.keys, gkeys, g.count * 8ull) || !SafeRead(g.vals, gvals, g.count * 8ull)) continue;
+                        for (uint32_t j = 0; j < g.count; j++)
+                        {
+                            uint64_t sym = 0; (*seen)++;
+                            if (gkeys[j] == want || (SafeRead(gvals[j] + 0x28, &sym, 8) && sym == want))
+                            {
+                                *outA = keys[i]; *outB = gkeys[j]; *outNode = gvals[j];
+                                memcpy(s_taskGroupNodes, gvals, g.count * 8ull); s_taskGroupN = g.count;
+                                return true;
+                            }
+                        }
+                    }
+                if (next == e) break;
+                e = next;
+            }
+        }
+        return false;
     }
 
     // ---- Shared world v1: enemies (host authoritative) ----
@@ -1297,6 +1342,8 @@ namespace Coop
         if (h >= -1000 && h <= 100000) s_localHealth = h;
     }
 
+    static char s_rulesNote[96]{}; static ULONGLONG s_rulesNoteAt = 0;   // last session-rule action, shown for 10 s
+
     // On-screen co-op status line (top-left), refreshed twice a second.
     static void UpdateStatusLine()
     {
@@ -1304,13 +1351,14 @@ namespace Coop
         ULONGLONG now = GetTickCount64();
         if (now - last < 500) return;
         last = now;
+        if (s_rulesNote[0] && now - s_rulesNoteAt > 10000) s_rulesNote[0] = 0;
         if (!s_peerOn && s_recMode != 2) { CoopStatusText[0] = 0; return; }
         StatePacket r; ULONGLONG at;
         { std::lock_guard<std::mutex> g(s_remoteLock); r = s_remote; at = s_remoteAt; }
         const char* role = (s_autoBecome || OverrideLookID) ? "Ellie" : "Joel";
         if (!at || now - at > 2000)
         {
-            sprintf_s(CoopStatusText, "CO-OP (%s): aguardando parceiro...", role);
+            _snprintf_s(CoopStatusText, _TRUNCATE, "CO-OP (%s): aguardando parceiro...", role);
             CoopStatusColor = 0xff40d0ff;   // amber (ABGR)
             return;
         }
@@ -1319,19 +1367,76 @@ namespace Coop
         {
             if (r.health <= 0)
             {
-                sprintf_s(CoopStatusText, "CO-OP (%s): PARCEIRO CAIU! | %s", role, CoopTaskName);
+                _snprintf_s(CoopStatusText, _TRUNCATE, "CO-OP (%s): PARCEIRO CAIU! | %s", role, CoopTaskName);
                 CoopStatusColor = 0xff5050ff;   // red
                 return;
             }
-            sprintf_s(CoopStatusText, "CO-OP (%s): conectado | vida do parceiro: %d | %s%s", role, (int)r.health, CoopTaskName,
-                EllieAddr() ? "" : " | companheira nao encontrada");
+            _snprintf_s(CoopStatusText, _TRUNCATE, "CO-OP (%s): conectado | vida do parceiro: %d | %s%s%s%s", role, (int)r.health, CoopTaskName,
+                EllieAddr() ? "" : " | companheira nao encontrada", s_rulesNote[0] ? " | " : "", s_rulesNote);
             CoopStatusColor = r.health < 30 ? 0xff40d0ff : 0xff80ff80;   // amber when low, else green
         }
         else
         {
-            sprintf_s(CoopStatusText, "CO-OP (%s): TRECHO DIFERENTE! voce: %s | parceiro: %s", role, CoopTaskName, r.task);
+            _snprintf_s(CoopStatusText, _TRUNCATE, "CO-OP (%s): TRECHO DIFERENTE! voce: %s | parceiro: %s%s%s", role, CoopTaskName, r.task,
+                s_rulesNote[0] ? " | " : "", s_rulesNote);
             CoopStatusColor = 0xff5050ff;   // red
         }
+    }
+
+    // ---- Session rules: shared deaths and following the host's task ----
+    // Death: when the partner goes down, restart from the checkpoint too (each game restarts its own dead
+    // player). Follow: the companion jumps to the host's task when they differ for a while.
+    static std::atomic<bool> s_sharedDeath{true}, s_followHost{true};
+    static ULONGLONG s_rulesCooldownUntil = 0;
+    // After we trigger a reload the level tears down over the next frames: no natives or NPC writes until it is back.
+    static ULONGLONG s_quietUntil = 0;
+    static uint64_t s_quietPlayer = 0;
+    static std::atomic<uint64_t> s_deathRestarts{0}, s_taskJumps{0};
+    constexpr ULONGLONG kFollowAfterMs = 15000;
+
+    // True while a reload we triggered is in flight: until 10 s passed AND a new player object exists.
+    static bool CoopQuiet()
+    {
+        if (!s_quietUntil) return false;
+        if (GetTickCount64() < s_quietUntil || !PlayerPtrAddr || PlayerPtrAddr == s_quietPlayer) return true;
+        s_quietUntil = 0;
+        return false;
+    }
+
+    static void SessionRulesTick()
+    {
+        static bool remoteWasDead = false; static ULONGLONG remoteAliveSince = 0, mismatchSince = 0;
+        ULONGLONG now = GetTickCount64();
+        StatePacket r; ULONGLONG at;
+        { std::lock_guard<std::mutex> g(s_remoteLock); r = s_remote; at = s_remoteAt; }
+        if (!at || now - at > 2000 || !PlayerPtrAddr) { mismatchSince = 0; return; }
+        bool remoteDead = (r.flags & kFlagDead) != 0;
+        bool sameTask = !r.task[0] || !CoopTaskName[0] || strcmp(r.task, CoopTaskName) == 0;
+        if (!remoteDead && !remoteWasDead && !remoteAliveSince) remoteAliveSince = now;
+        if (remoteDead && !remoteWasDead && s_sharedDeath && sameTask && s_localHealth > 0 && now >= s_rulesCooldownUntil &&
+            remoteAliveSince && now - remoteAliveSince > 2000 && RestartCheckpointInternal_Caller)
+        {
+            RestartCheckpointInternal_Caller(false, false);
+            s_quietUntil = now + 10000; s_quietPlayer = PlayerPtrAddr;
+            s_deathRestarts++; s_rulesCooldownUntil = now + 20000;
+            strcpy_s(s_rulesNote, "parceiro caiu: voltando ao checkpoint"); s_rulesNoteAt = now;
+        }
+        if (remoteDead != remoteWasDead) { remoteWasDead = remoteDead; remoteAliveSince = remoteDead ? 0 : now; }
+
+        if (!s_roleCompanion || !s_followHost || sameTask || !r.task[0] || !CoopTaskName[0]) { mismatchSince = 0; return; }
+        if (!mismatchSince) mismatchSince = now;
+        if (now - mismatchSince < kFollowAfterMs || now < s_rulesCooldownUntil) return;
+        mismatchSince = 0; s_rulesCooldownUntil = now + 30000;
+        uint64_t a = 0, b = 0, node = 0; int seen = 0;
+        s_rulesNoteAt = now;
+        LOG(L"Coop: follow host task %S\n", r.task);
+        if (!FindTaskNode(SID(r.task), &a, &b, &node, &seen)) { sprintf_s(s_rulesNote, "trecho do host nao encontrado: %.48s", r.task); return; }
+        LOG(L"Coop: task node a=%llx b=%llx node=%llx\n", a, b, node);
+        CallNative("task-play-debug!", { a, b, 0 });
+        LOG(L"Coop: task-play-debug! returned\n");
+        s_quietUntil = now + 10000; s_quietPlayer = PlayerPtrAddr;
+        s_taskJumps++;
+        sprintf_s(s_rulesNote, "indo para o trecho do host: %.48s", r.task);
     }
 
     // Called from the game's per-frame XInput poll (game main thread).
@@ -1341,6 +1446,7 @@ namespace Coop
         UpdateStatusLine();
         RunGameThreadJob();
         RunPendingNatives();
+        if (CoopQuiet()) { s_ellieCached = 0; s_companionCtl = 0; return; }
         s_ellieCached = EllieAddr();
         s_companionCtl = CompanionDemeanorCtl(s_ellieCached);
         WorldTick();
@@ -1349,6 +1455,8 @@ namespace Coop
         if (s_recMode == 2) { PlayTick(); ApplyRemoteToCompanion(); return; }
         if (s_peerOn)
         {
+            SessionRulesTick();
+            if (CoopQuiet()) return;
             PeerSendLocal();
             ApplyRemoteToCompanion();
             return;
@@ -1732,6 +1840,24 @@ namespace Coop
             sprintf_s(reply, replyLen, "devobj=%p onDisc(3ef3)=%u 3f2f=%u 3f3d=%u", obj, f[0], f[1], f[2]);
             return;
         }
+        if (strncmp(cmd, "taskfind", 8) == 0)
+        {
+            // taskfind <sid hex>: walk the task manager tables (module -> group -> node) for a node whose +0x28 is sid
+            unsigned long long want = 0;
+            if (sscanf_s(cmd + 8, "%llx", &want) != 1) { strcpy_s(reply, replyLen, "err usage: taskfind <sid>"); return; }
+            uint64_t a = 0, b = 0, node = 0;
+            int off = sprintf_s(reply, replyLen, "taskfind %llx", want), seen = 0;
+            if (FindTaskNode(want, &a, &b, &node, &seen))
+                off += sprintf_s(reply + off, replyLen - off, " a=%llx b=%llx node=%llx", (unsigned long long)a, (unsigned long long)b, (unsigned long long)node);
+            off += sprintf_s(reply + off, replyLen - off, " (nodes seen %d)", seen);
+            if (strstr(cmd, " list"))   // taskfind <sid> list: names of the tasks in the same group
+                for (uint32_t i = 0; i < s_taskGroupN && (size_t)off + 80 < replyLen; i++)
+                {
+                    uint64_t np = 0; char nm[64]{};
+                    if (SafeRead(s_taskGroupNodes[i], &np, 8) && SafeRead(np, nm, 63)) off += sprintf_s(reply + off, replyLen - off, "\n%s", nm);
+                }
+            return;
+        }
         if (strncmp(cmd, "world", 5) == 0)
         {
             // world [on|off] [host|companion]: shared-world (enemy) sync status / switches (role switch is for tests)
@@ -1739,8 +1865,11 @@ namespace Coop
             if (strstr(cmd, " off")) s_enemySync = false;
             if (strstr(cmd, " host")) s_roleCompanion = false;
             if (strstr(cmd, " companion")) s_roleCompanion = true;
+            if (strstr(cmd, " nofollow")) s_followHost = false; else if (strstr(cmd, " follow")) s_followHost = true;
+            if (strstr(cmd, " nodeath")) s_sharedDeath = false; else if (strstr(cmd, " death")) s_sharedDeath = true;
             int npcs; { std::lock_guard<std::mutex> g(s_npcLock); npcs = s_npcCount; }
-            sprintf_s(reply, replyLen, "world sync=%d role=%s npcs=%d enemyPkts sent=%llu recv=%llu reports sent=%llu recv=%llu kills=%llu heals=%llu moves=%llu",
+            int o2 = sprintf_s(reply, replyLen, "rules death=%d follow=%d deathRestarts=%llu taskJumps=%llu note='%s'\n", (int)s_sharedDeath.load(), (int)s_followHost.load(), (unsigned long long)s_deathRestarts.load(), (unsigned long long)s_taskJumps.load(), s_rulesNote);
+            sprintf_s(reply + o2, replyLen - o2, "world sync=%d role=%s npcs=%d enemyPkts sent=%llu recv=%llu reports sent=%llu recv=%llu kills=%llu heals=%llu moves=%llu",
                 (int)s_enemySync.load(), s_roleCompanion ? "companion" : "host", npcs, (unsigned long long)s_enemyPktSent.load(), (unsigned long long)s_enemyPktRecv.load(),
                 (unsigned long long)s_reportsSent.load(), (unsigned long long)s_reportsRecv.load(), (unsigned long long)s_enemyKills.load(),
                 (unsigned long long)s_enemyHeals.load(), (unsigned long long)s_enemyMoves.load());
@@ -2159,6 +2288,8 @@ namespace Coop
         LOG(L"Coop: SetDemeanor hook %s\n", InstallSetDemeanorHook() ? L"ok" : L"FAILED");
         s_roleCompanion = s_autoBecome;
         s_enemySync = GetPrivateProfileIntW(L"Coop", L"EnemySync", 1, ini) != 0;
+        s_sharedDeath = GetPrivateProfileIntW(L"Coop", L"SharedDeath", 1, ini) != 0;
+        s_followHost = GetPrivateProfileIntW(L"Coop", L"FollowHost", 1, ini) != 0;
         if (HANDLE census = CreateThread(nullptr, 0, CensusThread, nullptr, 0, nullptr)) SetThreadPriority(census, THREAD_PRIORITY_BELOW_NORMAL);
         HANDLE watch = CreateThread(nullptr, 0, CompanionWatchThread, nullptr, 0, nullptr);
         if (watch) SetThreadPriority(watch, THREAD_PRIORITY_BELOW_NORMAL);
