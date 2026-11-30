@@ -24,3 +24,4 @@ $ep = New-Object System.Drawing.Imaging.EncoderParameters 1
 $ep.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [long]$Quality)
 $small.Save([IO.Path]::GetFullPath($Out), $codec, $ep)
 $g.Dispose(); $g2.Dispose(); $full.Dispose(); $small.Dispose()
+& (Join-Path $PSScriptRoot 'coopctl.ps1') 'devflags 3f2f 1' | Out-Null   # the dev menu needs it

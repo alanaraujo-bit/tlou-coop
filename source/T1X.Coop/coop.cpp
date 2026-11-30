@@ -35,6 +35,10 @@ namespace Coop
     static std::mutex s_padLock;
     static PadState s_pad{};
     static ULONGLONG s_padUntil = 0;   // GetTickCount64 deadline for the injected state
+    // Virtual pad 1: the second player's controller (fed by the network or the pad1 command).
+    static PadState s_pad1{};
+    static ULONGLONG s_pad1Until = 0;
+    static std::atomic<bool> s_virtualPad1{false};
     static DWORD s_packet = 1;
     static std::atomic<bool> s_started{false};
 
@@ -47,6 +51,19 @@ namespace Coop
     static bool InjectedPad(DWORD user, XInputState* st)
     {
         s_getStateCalls++;
+        if (user == 1 && st && s_virtualPad1)
+        {
+            std::lock_guard<std::mutex> g(s_padLock);
+            bool live = GetTickCount64() < s_pad1Until;
+            memset(st, 0, sizeof(*st));
+            st->dwPacketNumber = ++s_packet;
+            if (live)
+            {
+                st->Gamepad.wButtons = s_pad1.buttons; st->Gamepad.bLeftTrigger = s_pad1.lt; st->Gamepad.bRightTrigger = s_pad1.rt;
+                st->Gamepad.sThumbLX = s_pad1.lx; st->Gamepad.sThumbLY = s_pad1.ly; st->Gamepad.sThumbRX = s_pad1.rx; st->Gamepad.sThumbRY = s_pad1.ry;
+            }
+            return true;
+        }
         if (user != 0 || !st) return false;
         std::lock_guard<std::mutex> g(s_padLock);
         if (GetTickCount64() >= s_padUntil)
@@ -68,9 +85,11 @@ namespace Coop
 
     static void Tick();
 
+    static std::atomic<uint64_t> s_xinputBuf{0}, s_xinputBuf1{0};   // the game's XINPUT_STATE buffer (research: trace input copies)
     static DWORD WINAPI HookGetState(DWORD user, XInputState* st)
     {
-        if (user == 0) Tick();   // the game polls pad 0 once per frame on its main loop
+        if (user == 0) { s_xinputBuf = (uint64_t)st; Tick(); }
+        if (user == 1) s_xinputBuf1 = (uint64_t)st;   // the game polls pad 0 once per frame on its main loop
         if (InjectedPad(user, st)) return ERROR_SUCCESS;
         return s_origGetState ? s_origGetState(user, st) : ERROR_DEVICE_NOT_CONNECTED;
     }
@@ -84,7 +103,7 @@ namespace Coop
     static DWORD WINAPI HookGetCaps(DWORD user, DWORD flags, void* caps)
     {
         s_getCapsCalls++;
-        if (s_virtualPad && user == 0 && caps)
+        if (caps && ((s_virtualPad && user == 0) || (s_virtualPad1 && user == 1)))
         {
             // XINPUT_CAPABILITIES: Type, SubType, Flags, Gamepad (12 bytes), Vibration (4 bytes)
             memset(caps, 0, 20);
@@ -1285,6 +1304,7 @@ namespace Coop
 
     static std::atomic<bool> s_keepOldPlayer{false};   // next respawn keeps the current player object alive
     static std::atomic<uint64_t> s_secondPlayer{0};    // the player object left behind by that respawn
+    static std::atomic<uint32_t> s_p2Id{0};            // its process id (+0x98): survives relocation
 
     static void RunPendingNatives()
     {
@@ -1321,29 +1341,111 @@ namespace Coop
             SIZE_T w; WriteProcessMemory(GetCurrentProcess(), killCall, saved, 5, &w);
             FlushInstructionCache(GetCurrentProcess(), killCall, 5);
             s_secondPlayer = oldPlayer;
+            uint32_t oldId = 0;
+            if (SafeRead(oldPlayer + 0x98, &oldId, 4)) s_p2Id = oldId;
         }
         sprintf_s(s_lastNativeResult, "spawn-player look=%s ret=%llx keptOld=%d old=%llx", look[0] ? look : "(default)", (unsigned long long)ret, (int)patched, (unsigned long long)oldPlayer);
         s_respawnDone = true;
     }
 
+    // ---- Second player: a second real Player object driven by its own controller (XInput pad 1) ----
+    // The engine merges every controller into one processed pad state D (rva 0x81e8340): the device loop calls
+    // ProcessPad(dev, D) (rva 0x21fc748) per connected pad and the first active pad wins. D then feeds the joypad
+    // objects at J+0x540+k*0x2430 (J = [rva 0x6426188]) through UpdateJoypad(joy, D, idx) (rva 0x2026478).
+    // Each Player picks its joypad through the int at Player+0x554c (sub-object +0x5530, field +0x1c): 2 = J+0x4da0.
+    // Split input: pad 1 is processed into a private D1 instead of D, and joypad k=4 (J+0x9600) is fed from D1;
+    // the second Player is pointed at k=4.
+    constexpr uint64_t kPadProcessRva = 0x21fc748, kJoypadUpdateRva = 0x2026478, kJoypadGlobalRva = 0x6426188;
+    constexpr uint64_t kPlayerVtRva = 0x2d8c530, kPlayerJoypadIdxOffset = 0x554c;
+    constexpr int kP2JoypadIdx = 4;
+    static uintptr_t s_padProcTramp = 0, s_joyUpdTramp = 0;
+    static std::atomic<bool> s_splitInput{false};
+    alignas(16) static uint8_t s_d1[0x1000]; static std::atomic<bool> s_d1Init{false};
+    static std::atomic<uint64_t> s_p2Slot{0}, s_p2Joypad{0}, s_d1Writes{0}, s_p2Feeds{0};
+
+    static uint64_t PadProcessHook(uint64_t dev, uint64_t d, uint64_t c, uint64_t e)
+    {
+        uint64_t b1 = s_xinputBuf1;
+        if (s_splitInput && b1 && dev == b1 - 0x28)
+        {
+            if (!s_d1Init) { SafeRead(d, s_d1, sizeof(s_d1)); s_d1Init = true; }
+            d = (uint64_t)s_d1; s_d1Writes++;
+        }
+        return ((Fn4)s_padProcTramp)(dev, d, c, e);
+    }
+    static uint64_t JoypadUpdateHook(uint64_t joy, uint64_t d, uint64_t idx, uint64_t e)
+    {
+        if (s_splitInput && s_d1Init && joy && joy == s_p2Joypad) { d = (uint64_t)s_d1; s_p2Feeds++; }
+        return ((Fn4)s_joyUpdTramp)(joy, d, idx, e);
+    }
+    // Player per-frame function (vtable slot 0x80, rva 0x180aca0): runs once per frame for every live Player with
+    // its current address, so it is where the second Player is recognised (any Player that is not the camera's).
+    constexpr uint64_t kPlayerTickRva = 0x180aca0;
+    static uintptr_t s_playerTickTramp = 0;
+    static std::atomic<uint64_t> s_p2Live{0}; static std::atomic<ULONGLONG> s_p2SeenAt{0};
+    static uint64_t PlayerTickHook(uint64_t self, uint64_t a, uint64_t b, uint64_t c)
+    {
+        uint32_t id = 0;
+        if (s_splitInput && self && s_p2Id && SafeRead(self + 0x98, &id, 4))
+        {
+            bool isP2 = id == s_p2Id;
+            if (isP2) { s_p2Live = self; s_p2SeenAt = GetTickCount64(); }
+            int32_t idx = 0, want = isP2 ? kP2JoypadIdx : 2;   // 2 = the game's own gameplay joypad
+            if (SafeRead(self + kPlayerJoypadIdxOffset, &idx, 4) && idx != want && (isP2 || idx == kP2JoypadIdx))
+            {
+                SIZE_T w;
+                WriteProcessMemory(GetCurrentProcess(), (LPVOID)(self + kPlayerJoypadIdxOffset), &want, 4, &w);
+            }
+        }
+        return ((Fn4)s_playerTickTramp)(self, a, b, c);
+    }
+    static uint64_t SecondPlayer()
+    {
+        uint64_t p = s_p2Live;
+        return (p && GetTickCount64() - s_p2SeenAt < 500) ? p : 0;
+    }
+    static void SplitInputTick()
+    {
+        if (!s_splitInput) return;
+        uint64_t J = 0;
+        if (SafeRead((uint64_t)GetModuleHandleW(nullptr) + kJoypadGlobalRva, &J, 8) && J) s_p2Joypad = J + 0x540 + kP2JoypadIdx * 0x2430ull;
+    }
+    static bool InstallSplitInputHooks()
+    {
+        auto hook = [](uint64_t rva, void* fn, uintptr_t* tramp) {
+            uintptr_t addr = (uintptr_t)GetModuleHandleW(nullptr) + rva;
+            size_t len = Memory::GetInstructionSize(addr, 14);
+            *tramp = len ? Memory::CreatePrologueHook(addr, 14) : 0;
+            if (!*tramp) return false;
+            Memory::DetourFunction64((void*)addr, fn, (DWORD)len);
+            return true;
+        };
+        return hook(kPadProcessRva, (void*)PadProcessHook, &s_padProcTramp) && hook(kJoypadUpdateRva, (void*)JoypadUpdateHook, &s_joyUpdTramp) &&
+               hook(kPlayerTickRva, (void*)PlayerTickHook, &s_playerTickTramp);
+    }
+
     // ---- Research: hardware read breakpoint on the game thread, recording who touches an address ----
     static std::atomic<DWORD> s_gameThreadId{0};
-    struct BpHit { uint64_t rip; uint64_t ret[12]; uint32_t count; uint64_t rcx; };
+    struct BpHit { uint64_t rip; uint64_t ret[12]; uint32_t count; uint64_t rcx, rdx; };
     static BpHit s_bpHits[64]; static std::atomic<int> s_bpN{0};
     static std::atomic<bool> s_bpArmed{false};
+    static int s_bpRw = 3;   // DR7 RW bits: 0 = execute, 1 = write only, 3 = read/write
     static LONG CALLBACK BpVeh(EXCEPTION_POINTERS* ep)
     {
-        if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(ep->ContextRecord->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
+        if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(ep->ContextRecord->Dr6 & 0xF)) return EXCEPTION_CONTINUE_SEARCH;
+        int which = (ep->ContextRecord->Dr6 & 1) ? 0 : (ep->ContextRecord->Dr6 & 2) ? 1 : (ep->ContextRecord->Dr6 & 4) ? 2 : 3;
+        if (s_bpRw == 0) ep->ContextRecord->EFlags |= 0x10000;   // execution breakpoint: resume flag, or it fires forever
         ep->ContextRecord->Dr6 = 0;
-        if (!s_bpArmed) { ep->ContextRecord->Dr7 &= ~3ull; return EXCEPTION_CONTINUE_EXECUTION; }
+        if (!s_bpArmed) { ep->ContextRecord->Dr7 &= ~0xFFull; return EXCEPTION_CONTINUE_EXECUTION; }
         uint64_t rip = ep->ContextRecord->Rip, lo = (uint64_t)GetModuleHandleW(nullptr);
         int n = s_bpN;
-        for (int i = 0; i < n; i++) if (s_bpHits[i].rip == rip) { s_bpHits[i].count++; return EXCEPTION_CONTINUE_EXECUTION; }
+        for (int i = 0; i < n; i++) if (s_bpHits[i].rip == rip && (s_bpRw != 0 || s_bpHits[i].rcx == ep->ContextRecord->Rcx)) { s_bpHits[i].count++; return EXCEPTION_CONTINUE_EXECUTION; }
+        (void)which;
         if (n >= 64) return EXCEPTION_CONTINUE_EXECUTION;
-        BpHit h{ rip, {}, 1, 0 };
+        BpHit h{ rip, {}, 1, 0, 0 };
         // Call chain by real unwinding (x64 unwind data); also records rcx at the faulting frame.
         CONTEXT c = *ep->ContextRecord; int k = 0;
-        h.rcx = c.Rcx;
+        h.rcx = c.Rcx; h.rdx = c.Rdx;
         for (int depth = 0; depth < 32 && k < 12; depth++)
         {
             DWORD64 imageBase = 0;
@@ -1357,6 +1459,7 @@ namespace Coop
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // Sets/clears DR0 (read/write, 4 bytes) on the game thread. Runs on the control thread.
+    static uint64_t s_bpExtra[3]{};   // DR1..DR3 addresses (8-byte watch) for multi-address scans
     static bool SetGameThreadBp(uint64_t addr)
     {
         static void* veh = nullptr;
@@ -1375,8 +1478,15 @@ namespace Coop
             CONTEXT ctx{}; ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
             if (GetThreadContext(t, &ctx))
             {
-                ctx.Dr0 = addr;
-                ctx.Dr7 = addr ? ((ctx.Dr7 & ~0xF0003ull) | 1ull | (3ull << 16) | (3ull << 18)) : (ctx.Dr7 & ~3ull);
+                ctx.Dr0 = addr; ctx.Dr1 = addr ? s_bpExtra[0] : 0; ctx.Dr2 = addr ? s_bpExtra[1] : 0; ctx.Dr3 = addr ? s_bpExtra[2] : 0;
+                uint64_t dr7 = ctx.Dr7 & ~0xFFFF00FFull;
+                if (addr)
+                {
+                    uint64_t len = s_bpRw == 0 ? 0ull : s_bpExtra[0] ? 2ull : 3ull;   // execute: len 0; multi: 8 bytes; else 4
+                    uint64_t a[4] = { addr, s_bpExtra[0], s_bpExtra[1], s_bpExtra[2] };
+                    for (int i = 0; i < 4; i++) if (a[i]) dr7 |= (1ull << (i * 2)) | ((uint64_t)s_bpRw << (16 + i * 4)) | (len << (18 + i * 4));
+                }
+                ctx.Dr7 = dr7;
                 if (SetThreadContext(t, &ctx)) set++;
             }
             ResumeThread(t); CloseHandle(t);
@@ -1538,6 +1648,7 @@ namespace Coop
     static void Tick()
     {
         s_gameThreadId = GetCurrentThreadId();
+        SplitInputTick();
         SampleLocalHealth();
         UpdateStatusLine();
         RunGameThreadJob();
@@ -1936,11 +2047,26 @@ namespace Coop
             sprintf_s(reply, replyLen, "devobj=%p onDisc(3ef3)=%u 3f2f=%u 3f3d=%u", obj, f[0], f[1], f[2]);
             return;
         }
+        if (strncmp(cmd, "split", 5) == 0)
+        {
+            // split [find] [on|off]: second Player on its own controller (XInput pad 1 -> joypad k=4)
+            if (strstr(cmd, " on")) { s_virtualPad1 = true; s_splitInput = true; }
+            if (strstr(cmd, " off")) s_splitInput = false;
+            uint64_t p2 = SecondPlayer(); int32_t idx = -1; float v[3]{};
+            if (p2) { SafeRead(p2 + kPlayerJoypadIdxOffset, &idx, 4); SafeRead(p2 + kPosOffset, v, sizeof(v)); }
+            sprintf_s(reply, replyLen, "split on=%d p2=%llx idx=%d pos=%.2f %.2f %.2f joy=%llx d1Writes=%llu p2Feeds=%llu hooked=%d", (int)s_splitInput.load(), (unsigned long long)p2, idx, v[0], v[1], v[2],
+                (unsigned long long)s_p2Joypad.load(), (unsigned long long)s_d1Writes.load(), (unsigned long long)s_p2Feeds.load(), s_padProcTramp && s_joyUpdTramp);
+            return;
+        }
+        if (strncmp(cmd, "xbuf", 4) == 0) { sprintf_s(reply, replyLen, "xbuf %llx %llx", (unsigned long long)s_xinputBuf.load(), (unsigned long long)s_xinputBuf1.load()); return; }
         if (strncmp(cmd, "hwbp", 4) == 0)
         {
-            // hwbp <addr> <ms>: read/write breakpoint on the game thread for ms, then list code that touched addr
+            // hwbp <addr> <ms> [w] [+a2 +a3 +a4]: read/write (or write) breakpoints on all game threads for ms, then list code
             unsigned long long a = 0; unsigned ms = 0;
+            memset(s_bpExtra, 0, sizeof(s_bpExtra));
+            if (const char* plus = strchr(cmd, '+')) sscanf_s(plus, "+%llx +%llx +%llx", &s_bpExtra[0], &s_bpExtra[1], &s_bpExtra[2]);
             if (sscanf_s(cmd + 4, "%llx %u", &a, &ms) != 2 || !a || ms > 10000 || !s_gameThreadId) { strcpy_s(reply, replyLen, "err usage: hwbp <addr> <ms<=10000> (in game)"); return; }
+            s_bpRw = strstr(cmd + 4, " w") ? 1 : strstr(cmd + 4, " x") ? 0 : 3;
             s_bpN = 0; s_bpArmed = true;
             if (!SetGameThreadBp(a)) { s_bpArmed = false; strcpy_s(reply, replyLen, "err set context"); return; }
             Sleep(ms);
@@ -1950,7 +2076,7 @@ namespace Coop
             uint64_t lo = (uint64_t)GetModuleHandleW(nullptr);
             for (int i = 0; i < n && (size_t)off + 160 < replyLen; i++)
             {
-                off += sprintf_s(reply + off, replyLen - off, "\n%llx x%u |", (unsigned long long)(s_bpHits[i].rip - lo), s_bpHits[i].count);
+                off += sprintf_s(reply + off, replyLen - off, "\n%llx x%u rcx=%llx rdx=%llx |", (unsigned long long)(s_bpHits[i].rip - lo), s_bpHits[i].count, (unsigned long long)s_bpHits[i].rcx, (unsigned long long)s_bpHits[i].rdx);
                 for (int k = 0; k < 12 && s_bpHits[i].ret[k]; k++) off += sprintf_s(reply + off, replyLen - off, " %llx", (unsigned long long)s_bpHits[i].ret[k]);
             }
             return;
@@ -2336,7 +2462,20 @@ namespace Coop
             return;
         }
         if (strncmp(cmd, "focus", 5) == 0) { s_forceFocus = atoi(cmd + 5) != 0; strcpy_s(reply, replyLen, "ok"); return; }
+        if (strncmp(cmd, "vpad1", 5) == 0) { s_virtualPad1 = atoi(cmd + 5) != 0; strcpy_s(reply, replyLen, "ok"); return; }
         if (strncmp(cmd, "vpad", 4) == 0) { s_virtualPad = atoi(cmd + 4) != 0; strcpy_s(reply, replyLen, "ok"); return; }
+        if (strncmp(cmd, "pad1 ", 5) == 0)
+        {
+            unsigned buttons = 0; int lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0, ms = 0;
+            if (sscanf_s(cmd + 4, "%x %d %d %d %d %d %d %d", &buttons, &lx, &ly, &rx, &ry, &lt, &rt, &ms) != 8 || ms < 0 || ms > 60000) { strcpy_s(reply, replyLen, "err usage: pad1 <hexbuttons> <lx> <ly> <rx> <ry> <lt> <rt> <ms>"); return; }
+            auto cs = [](int v) { return (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v); };
+            auto cb = [](int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); };
+            std::lock_guard<std::mutex> g(s_padLock);
+            s_pad1 = { (uint16_t)buttons, cb(lt), cb(rt), cs(lx), cs(ly), cs(rx), cs(ry) };
+            s_pad1Until = GetTickCount64() + (ULONGLONG)ms;
+            strcpy_s(reply, replyLen, "ok");
+            return;
+        }
         if (strncmp(cmd, "pos", 3) == 0)
         {
             float p[3];
@@ -2418,6 +2557,7 @@ namespace Coop
         LOG(L"Coop: AI gate slot %d\n", GateSet(kNpcUpdateRva, 0, 0, false));
         LOG(L"Coop: Buddy::Init hook %s\n", InstallBuddyInitHook() ? L"ok" : L"FAILED");
         LOG(L"Coop: SetDemeanor hook %s\n", InstallSetDemeanorHook() ? L"ok" : L"FAILED");
+        LOG(L"Coop: split-input hooks %s\n", InstallSplitInputHooks() ? L"ok" : L"FAILED");
         s_roleCompanion = s_autoBecome;
         s_enemySync = GetPrivateProfileIntW(L"Coop", L"EnemySync", 1, ini) != 0;
         s_sharedDeath = GetPrivateProfileIntW(L"Coop", L"SharedDeath", 1, ini) != 0;
