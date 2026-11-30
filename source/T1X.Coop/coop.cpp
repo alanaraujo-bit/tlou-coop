@@ -45,7 +45,7 @@ namespace Coop
     using XInputGetCaps_t = DWORD(WINAPI*)(DWORD, DWORD, void*);
     static XInputGetCaps_t s_origGetCaps = nullptr;
     static std::atomic<uint64_t> s_getStateCalls{0}, s_getCapsCalls{0};
-    // Report pad 0 as connected even without hardware. shortcut: hides a real pad 0; make it an ini option before release.
+    // Report pad 0 as connected even without hardware (a real pad 0 still wins: see InjectedPad).
     static std::atomic<bool> s_virtualPad{true};
 
     static bool InjectedPad(DWORD user, XInputState* st)
@@ -69,6 +69,8 @@ namespace Coop
         if (GetTickCount64() >= s_padUntil)
         {
             if (!s_virtualPad) return false;
+            // A real controller in slot 0 wins; the virtual one only stands in when nothing is plugged in.
+            if (s_origGetState && s_origGetState(0, st) == ERROR_SUCCESS) return true;
             // Connected but idle, so the game keeps polling pad 0.
             memset(st, 0, sizeof(*st));
             st->dwPacketNumber = s_packet;
@@ -1450,6 +1452,96 @@ namespace Coop
                hook(kPlayerTickRva, (void*)PlayerTickHook, &s_playerTickTramp);
     }
 
+    // ---- Second Joel's camera: route his camera requests to camera manager 1 ----
+    // The engine keeps kMaxCameraManagers = 2 managers (handles at rva 0x471d6e8) picked by GameInfo::GetPlayerIndex()
+    // (GameInfo = getter rva 0x3dd86c(0,0), vfunc 0xd0, which always returns 0 in this build). Without this, the
+    // second Joel aiming pushes an aim camera onto the local camera. While a process update (rva 0x1ef2184) runs
+    // for the second Joel, GetPlayerIndex returns 1 on that thread, so his requests land on the unused manager 1.
+    constexpr uint64_t kProcessUpdateRva = 0x1ef2184, kGameInfoGetterRva = 0x3dd86c, kGetPlayerIndexSlot = 0xd0;
+    static thread_local int t_playerIndex = 0;
+    static std::atomic<int> s_camSplit{0};   // 0 off, 1 process update only, 2 + animation slots (experiment)
+    static uintptr_t s_procUpdTramp = 0;
+    static std::atomic<uint64_t> s_p2Updates{0};
+    static int GetPlayerIndexHook(void*) { return t_playerIndex; }
+    static uint64_t ProcessUpdateHook(uint64_t proc, uint64_t b, uint64_t c, uint64_t d)
+    {
+        uint32_t id = 0; uint64_t vt = 0;
+        bool p2 = s_camSplit >= 1 && s_splitInput && s_p2Id && proc && SafeRead(proc, &vt, 8) && vt == (uint64_t)GetModuleHandleW(nullptr) + kPlayerVtRva &&
+                  SafeRead(proc + 0x98, &id, 4) && id == s_p2Id;
+        if (!p2) return ((Fn4)s_procUpdTramp)(proc, b, c, d);
+        int saved = t_playerIndex; t_playerIndex = 1; s_p2Updates++;
+        uint64_t r = ((Fn4)s_procUpdTramp)(proc, b, c, d);
+        t_playerIndex = saved;
+        return r;
+    }
+    static bool InstallSecondCameraHooks()
+    {
+        uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+        uint8_t* fn = base + kProcessUpdateRva;
+        static const uint8_t expect[14] = { 0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0xe8 };
+        if (memcmp(fn, expect, 10) != 0) return false;   // different build: leave it alone
+        // Trampoline: the first 3 instructions, the relative call re-encoded as an absolute one, then jump back.
+        uint8_t* t = (uint8_t*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!t) return false;
+        uint64_t callee = (uint64_t)(fn + 14) + *(int32_t*)(fn + 10), back = (uint64_t)(fn + 14);
+        size_t o = 0;
+        memcpy(t, fn, 9); o = 9;
+        t[o++] = 0x48; t[o++] = 0xB8; memcpy(t + o, &callee, 8); o += 8;          // mov rax, callee
+        t[o++] = 0xFF; t[o++] = 0xD0;                                            // call rax
+        t[o++] = 0xFF; t[o++] = 0x25; memset(t + o, 0, 4); o += 4; memcpy(t + o, &back, 8); o += 8;   // jmp [rip]
+        s_procUpdTramp = (uintptr_t)t;
+        Memory::DetourFunction64(fn, (void*)ProcessUpdateHook, 14);
+        return true;
+    }
+    // The animation-phase updates (Player vtable slots 0x670..0x6a0, called by the dispatcher at rva 0x21f6000)
+    // also run the second Joel's aim/camera logic: wrap them the same way.
+    static constexpr uint32_t kAnimSlots[5] = { 0x670, 0x678, 0x680, 0x688, 0x6a0 };
+    static uint64_t s_animOrig[5];
+    template <int I>
+    static uint64_t AnimSlotHook(uint64_t self, uint64_t b, uint64_t c, uint64_t d)
+    {
+        uint32_t id = 0;
+        bool p2 = s_camSplit >= 2 && s_splitInput && s_p2Id && SafeRead(self + 0x98, &id, 4) && id == s_p2Id;
+        if (!p2) return ((Fn4)s_animOrig[I])(self, b, c, d);
+        int saved = t_playerIndex; t_playerIndex = 1;
+        uint64_t r = ((Fn4)s_animOrig[I])(self, b, c, d);
+        t_playerIndex = saved;
+        return r;
+    }
+    static bool PatchPlayerAnimSlots()
+    {
+        static void* const hooks[5] = { (void*)AnimSlotHook<0>, (void*)AnimSlotHook<1>, (void*)AnimSlotHook<2>, (void*)AnimSlotHook<3>, (void*)AnimSlotHook<4> };
+        uint64_t vt = (uint64_t)GetModuleHandleW(nullptr) + kPlayerVtRva;
+        DWORD old = 0;
+        if (!VirtualProtect((LPVOID)(vt + 0x670), 0x40, PAGE_READWRITE, &old)) return false;
+        for (int i = 0; i < 5; i++) { s_animOrig[i] = *(uint64_t*)(vt + kAnimSlots[i]); *(void**)(vt + kAnimSlots[i]) = hooks[i]; }
+        VirtualProtect((LPVOID)(vt + 0x670), 0x40, old, &old);
+        return true;
+    }
+
+    // GameInfo vtable slot 0xd0 -> GetPlayerIndexHook. GameInfo exists only once the engine is up: called from Tick().
+    static void PatchGetPlayerIndexOnce()
+    {
+        static bool done = false;
+        if (done) return;
+        uint8_t* base = (uint8_t*)GetModuleHandleW(nullptr);
+        using Getter_t = uint8_t* (*)(uint64_t, uint64_t);
+        uint8_t* gi = ((Getter_t)(base + kGameInfoGetterRva))(0, 0);
+        uint64_t vt = 0;
+        if (!gi || !SafeRead((uint64_t)gi, &vt, 8)) return;
+        uint64_t cur = 0;
+        if (!SafeRead(vt + kGetPlayerIndexSlot, &cur, 8) || cur != (uint64_t)base + 0x3f3940) { done = true; LOG(L"Coop: GetPlayerIndex slot unexpected, not patched\n"); return; }
+        void* hook = (void*)GetPlayerIndexHook;
+        DWORD old = 0;   // vtables live in read-only .rdata
+        if (VirtualProtect((LPVOID)(vt + kGetPlayerIndexSlot), 8, PAGE_READWRITE, &old))
+        {
+            *(void**)(vt + kGetPlayerIndexSlot) = hook;
+            VirtualProtect((LPVOID)(vt + kGetPlayerIndexSlot), 8, old, &old);
+            done = true;
+        }
+        LOG(L"Coop: GetPlayerIndex patched %d\n", (int)done);
+    }
+
     // ---- Research: hardware read breakpoint on the game thread, recording who touches an address ----
     static std::atomic<DWORD> s_gameThreadId{0};
     struct BpHit { uint64_t rip; uint64_t ret[12]; uint32_t count; uint64_t rcx, rdx; };
@@ -1764,6 +1856,7 @@ namespace Coop
     {
         s_gameThreadId = GetCurrentThreadId();
         SplitInputTick();
+        if (s_splitInput) PatchGetPlayerIndexOnce();
         SampleLocalHealth();
         UpdateStatusLine();
         RunGameThreadJob();
@@ -2179,10 +2272,11 @@ namespace Coop
             // split [find] [on|off]: second Player on its own controller (XInput pad 1 -> joypad k=4)
             if (strstr(cmd, " on")) { s_virtualPad1 = true; s_splitInput = true; }
             if (strstr(cmd, " off")) s_splitInput = false;
+            if (const char* cs = strstr(cmd, " cam ")) s_camSplit = atoi(cs + 5);
             uint64_t p2 = SecondPlayer(); int32_t idx = -1; float v[3]{};
             if (p2) { SafeRead(p2 + kPlayerJoypadIdxOffset, &idx, 4); SafeRead(p2 + kPosOffset, v, sizeof(v)); }
-            sprintf_s(reply, replyLen, "split on=%d p2=%llx idx=%d pos=%.2f %.2f %.2f joy=%llx d1Writes=%llu p2Feeds=%llu hooked=%d", (int)s_splitInput.load(), (unsigned long long)p2, idx, v[0], v[1], v[2],
-                (unsigned long long)s_p2Joypad.load(), (unsigned long long)s_d1Writes.load(), (unsigned long long)s_p2Feeds.load(), s_padProcTramp && s_joyUpdTramp);
+            sprintf_s(reply, replyLen, "split on=%d p2=%llx idx=%d pos=%.2f %.2f %.2f joy=%llx d1Writes=%llu p2Feeds=%llu hooked=%d p2Updates=%llu cam=%d", (int)s_splitInput.load(), (unsigned long long)p2, idx, v[0], v[1], v[2],
+                (unsigned long long)s_p2Joypad.load(), (unsigned long long)s_d1Writes.load(), (unsigned long long)s_p2Feeds.load(), s_padProcTramp && s_joyUpdTramp, (unsigned long long)s_p2Updates.load(), s_camSplit.load());
             return;
         }
         if (strncmp(cmd, "xbuf", 4) == 0) { sprintf_s(reply, replyLen, "xbuf %llx %llx", (unsigned long long)s_xinputBuf.load(), (unsigned long long)s_xinputBuf1.load()); return; }
@@ -2689,6 +2783,8 @@ namespace Coop
         LOG(L"Coop: Buddy::Init hook %s\n", InstallBuddyInitHook() ? L"ok" : L"FAILED");
         LOG(L"Coop: SetDemeanor hook %s\n", InstallSetDemeanorHook() ? L"ok" : L"FAILED");
         LOG(L"Coop: split-input hooks %s\n", InstallSplitInputHooks() ? L"ok" : L"FAILED");
+        LOG(L"Coop: second-camera hook %s\n", InstallSecondCameraHooks() ? L"ok" : L"FAILED");
+        LOG(L"Coop: player anim-slot wrappers %s\n", PatchPlayerAnimSlots() ? L"ok" : L"FAILED");
         s_roleCompanion = s_autoBecome;
         s_enemySync = GetPrivateProfileIntW(L"Coop", L"EnemySync", 1, ini) != 0;
         s_sharedDeath = GetPrivateProfileIntW(L"Coop", L"SharedDeath", 1, ini) != 0;
