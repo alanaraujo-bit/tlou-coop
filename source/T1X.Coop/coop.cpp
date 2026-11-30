@@ -685,6 +685,11 @@ namespace Coop
     static float s_lastRemotePos[3]{}; static ULONGLONG s_lastRemoteT = 0; static float s_remoteSpeed = 0;
     static std::atomic<uint64_t> s_moveCmds{0}, s_teleports{0};
 
+    // The companion NPC (the chapter's buddy) chosen by the census; drives npc-move-to and the stance sync.
+    static char s_companionName[48] = "ellie";
+    static std::atomic<uint64_t> s_companionSid{0};
+    static char s_companionOverride[48]{};   // ini CompanionName (empty = auto)
+
     static void CallMoveTo(const float pos[3], const float rot[4], int speed)
     {
         alignas(16) static float bf[20];
@@ -699,7 +704,7 @@ namespace Coop
             uintptr_t entry = ScriptManager_LookupClass ? ScriptManager_LookupClass(SID("npc-move-to"), 0) : 0;
             if (!entry || !SafeRead(entry + 8, &fn, 8)) { fn = 0; return; }
         }
-        uint64_t argv[8] = { SID("ellie"), (uint64_t)bf, (uint64_t)speed, 0, SID("none"), 0, 0, 0 };
+        uint64_t argv[8] = { s_companionSid ? s_companionSid.load() : SID("ellie"), (uint64_t)bf, (uint64_t)speed, 0, SID("none"), 0, 0, 0 };
         uint64_t ret = 0;
         ((void (*)(uint64_t*, uint32_t, uint64_t*))fn)(&ret, 8, argv);
         s_moveCmds++;
@@ -712,8 +717,9 @@ namespace Coop
         uint64_t p = 0, q = 0, o = 0;
         if (!e || !SafeRead(e + 0x1d18, &p, 8) || !SafeRead(p + 8, &q, 8) || !SafeRead(q, &o, 8) || (o & 7)) return 0;
         uint64_t vt = 0, lo = (uint64_t)GetModuleHandleW(nullptr);
-        // shortcut: only the controller class seen on Ellie (build 3817329); widen when other buddies need it.
-        if (!SafeRead(o, &vt, 8) || vt != lo + 0x30b1f30) return 0;
+        // Any controller class whose vfunc 0x218 is SetDemeanor (rva 0x150cbb4): Ellie's (vt 0x30b1f30) and other buddies'.
+        uint64_t fn = 0;
+        if (!SafeRead(o, &vt, 8) || vt < lo || vt > lo + 0x8000000 || !SafeRead(vt + 0x218, &fn, 8) || fn != lo + 0x150cbb4) return 0;
         return o;
     }
     // Hook on SetDemeanor: the buddy AI re-requests its own demeanor every frame, so an override has to
@@ -866,7 +872,8 @@ namespace Coop
     // damage/kills it dealt so the host applies them. The companion character itself is excluded.
     static std::atomic<bool> s_roleCompanion{false};
     static std::atomic<bool> s_enemySync{true};
-    static const char* const kCompanionName = "ellie";   // shortcut: Ellie only; per-chapter buddy names come with step 4.
+    // Buddies in story order of preference: the first one present in the level is the companion NPC.
+    static const char* const kBuddyNames[] = { "ellie", "tess", "bill", "henry", "sam", "tommy", "marlene" };
 
     using Native_t = void (*)(uint64_t*, uint32_t, uint64_t*);
     static uintptr_t NativeFn(const char* name)
@@ -919,8 +926,15 @@ namespace Coop
         memcpy(s_npcs, next, m * sizeof(NpcRec)); s_npcCount = m;
         s_censusReady = false;
         // The companion is the NPC with the buddy's name: a stable handle even when her class/vtable changes.
-        for (int j = 0; j < m; j++)
-            if (strcmp(s_npcs[j].name, kCompanionName) == 0 && s_ellieSlot != s_npcs[j].slot) s_ellieSlot = s_npcs[j].slot;
+        int pick = -1;
+        if (s_companionOverride[0]) { for (int j = 0; j < m && pick < 0; j++) if (strcmp(s_npcs[j].name, s_companionOverride) == 0) pick = j; }
+        else for (const char* b : kBuddyNames) { for (int j = 0; j < m && pick < 0; j++) if (strcmp(s_npcs[j].name, b) == 0) pick = j; if (pick >= 0) break; }
+        if (pick >= 0)
+        {
+            if (strcmp(s_companionName, s_npcs[pick].name) != 0) { strcpy_s(s_companionName, s_npcs[pick].name); LOG(L"Coop: companion NPC is '%S'\n", s_companionName); }
+            s_companionSid = s_npcs[pick].sid;
+            if (s_ellieSlot != s_npcs[pick].slot) s_ellieSlot = s_npcs[pick].slot;
+        }
     }
 
     static DWORD WINAPI CensusThread(LPVOID)
@@ -986,7 +1000,7 @@ namespace Coop
         if (s_peerSock != INVALID_SOCKET) sendto(s_peerSock, (const char*)p, len, 0, (sockaddr*)&s_peerAddr, sizeof(s_peerAddr));
     }
 
-    static bool IsCompanionRec(const NpcRec& r) { return strcmp(r.name, kCompanionName) == 0; }
+    static bool IsCompanionRec(const NpcRec& r) { return strcmp(r.name, s_companionName) == 0; }
 
     // Host: stream every NPC (10 Hz) and apply the companion's damage/kill reports.
     static void HostWorldTick()
@@ -1868,7 +1882,7 @@ namespace Coop
             if (strstr(cmd, " nofollow")) s_followHost = false; else if (strstr(cmd, " follow")) s_followHost = true;
             if (strstr(cmd, " nodeath")) s_sharedDeath = false; else if (strstr(cmd, " death")) s_sharedDeath = true;
             int npcs; { std::lock_guard<std::mutex> g(s_npcLock); npcs = s_npcCount; }
-            int o2 = sprintf_s(reply, replyLen, "rules death=%d follow=%d deathRestarts=%llu taskJumps=%llu note='%s'\n", (int)s_sharedDeath.load(), (int)s_followHost.load(), (unsigned long long)s_deathRestarts.load(), (unsigned long long)s_taskJumps.load(), s_rulesNote);
+            int o2 = sprintf_s(reply, replyLen, "companion=%s rules death=%d follow=%d deathRestarts=%llu taskJumps=%llu note='%s'\n", s_companionName, (int)s_sharedDeath.load(), (int)s_followHost.load(), (unsigned long long)s_deathRestarts.load(), (unsigned long long)s_taskJumps.load(), s_rulesNote);
             sprintf_s(reply + o2, replyLen - o2, "world sync=%d role=%s npcs=%d enemyPkts sent=%llu recv=%llu reports sent=%llu recv=%llu kills=%llu heals=%llu moves=%llu",
                 (int)s_enemySync.load(), s_roleCompanion ? "companion" : "host", npcs, (unsigned long long)s_enemyPktSent.load(), (unsigned long long)s_enemyPktRecv.load(),
                 (unsigned long long)s_reportsSent.load(), (unsigned long long)s_reportsRecv.load(), (unsigned long long)s_enemyKills.load(),
@@ -2290,6 +2304,9 @@ namespace Coop
         s_enemySync = GetPrivateProfileIntW(L"Coop", L"EnemySync", 1, ini) != 0;
         s_sharedDeath = GetPrivateProfileIntW(L"Coop", L"SharedDeath", 1, ini) != 0;
         s_followHost = GetPrivateProfileIntW(L"Coop", L"FollowHost", 1, ini) != 0;
+        wchar_t wbuddy[48]{};
+        GetPrivateProfileStringW(L"Coop", L"CompanionName", L"", wbuddy, 48, ini);   // e.g. tess; empty = pick by census
+        WideCharToMultiByte(CP_UTF8, 0, wbuddy, -1, s_companionOverride, sizeof(s_companionOverride), nullptr, nullptr);
         if (HANDLE census = CreateThread(nullptr, 0, CensusThread, nullptr, 0, nullptr)) SetThreadPriority(census, THREAD_PRIORITY_BELOW_NORMAL);
         HANDLE watch = CreateThread(nullptr, 0, CompanionWatchThread, nullptr, 0, nullptr);
         if (watch) SetThreadPriority(watch, THREAD_PRIORITY_BELOW_NORMAL);
