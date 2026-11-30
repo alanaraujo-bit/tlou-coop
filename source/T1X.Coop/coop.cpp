@@ -977,7 +977,16 @@ namespace Coop
     constexpr int kMaxEnemies = 32;
     struct EnemyPacket { EnemyHeader h; EnemyEntry e[kMaxEnemies]; };
     struct ReportPacket { uint32_t magic; uint16_t version; uint16_t kind; uint32_t seq; StringId64 sid; int32_t health; uint32_t flags; };
+    constexpr size_t kPadBytes = 0x540;            // the engine's processed pad state (memset size in the input update)
+    struct PadPacket { EnemyHeader h; float camYaw; uint8_t pad[kPadBytes]; };
 #pragma pack(pop)
+    constexpr uint16_t kKindPad = 4;
+    constexpr uint64_t kActivePadRva = 0x81e6f10;   // processed state of the active input device (pad or keyboard)
+    static std::mutex s_remotePadLock;
+    static PadPacket s_remotePad{}; static ULONGLONG s_remotePadAt = 0;
+    alignas(16) static uint8_t s_p2Pad[kPadBytes]; static std::atomic<bool> s_p2PadLive{false};
+    static std::atomic<uint64_t> s_padPktRecv{0};
+    static std::atomic<bool> s_twoJoels{false};          // ini SecondPlayer = joel
     constexpr uint8_t kEnemyDead = 1;
 
     static std::mutex s_enemyLock;
@@ -1001,6 +1010,19 @@ namespace Coop
             std::lock_guard<std::mutex> g(s_enemyLock);
             memcpy(&s_hostEnemies, buf, n); s_hostEnemiesAt = GetTickCount64(); s_hostEnemiesNew = true;
             s_enemyPktRecv++;
+            return true;
+        }
+        if (h->kind == kKindPad)
+        {
+            if (n != (int)sizeof(PadPacket)) return false;
+            auto p = (const PadPacket*)buf;
+            if (!std::isfinite(p->camYaw) || fabsf(p->camYaw) > 10.0f) return false;
+            // Pad floats come from the network: drop non-finite or out-of-range stick values (the rest is flags/counters).
+            const float* f = (const float*)p->pad;
+            for (int i = 0; i < 8; i++) if (!std::isfinite(f[i]) || fabsf(f[i]) > 2.0f) return false;
+            std::lock_guard<std::mutex> g(s_remotePadLock);
+            memcpy(&s_remotePad, buf, sizeof(PadPacket)); s_remotePadAt = GetTickCount64();
+            s_padPktRecv++;
             return true;
         }
         if (h->kind == kKindReport)
@@ -1375,7 +1397,11 @@ namespace Coop
     }
     static uint64_t JoypadUpdateHook(uint64_t joy, uint64_t d, uint64_t idx, uint64_t e)
     {
-        if (s_splitInput && s_d1Init && joy && joy == s_p2Joypad) { d = (uint64_t)s_d1; s_p2Feeds++; }
+        if (s_splitInput && joy && joy == s_p2Joypad)
+        {
+            if (s_twoJoels && s_p2PadLive) { d = (uint64_t)s_p2Pad; s_p2Feeds++; }   // partner's pad from the network
+            else if (s_d1Init) { d = (uint64_t)s_d1; s_p2Feeds++; }                 // local pad 1 (tests)
+        }
         return ((Fn4)s_joyUpdTramp)(joy, d, idx, e);
     }
     // Player per-frame function (vtable slot 0x80, rva 0x180aca0): runs once per frame for every live Player with
@@ -1644,6 +1670,95 @@ namespace Coop
         sprintf_s(s_rulesNote, "indo para o trecho do host: %.48s", r.task);
     }
 
+    // ---- Second Joel over the network (input replication + drift correction) ----
+    // Each PC sends its processed active pad (PA, rva 0x81e6f10: controller or keyboard alike) and its camera yaw.
+    // The receiver feeds that pad to the second Joel's joypad, with the left stick rotated from the sender's
+    // camera frame into the local camera frame, and snaps the second Joel to the sender's real position when they drift.
+    static float s_localCamYaw = 0;                      // radians, sampled on the game thread
+    static std::atomic<uint64_t> s_padPktSent{0}, s_p2Snaps{0};
+    static std::atomic<bool> s_autoJoel2Done{false};
+
+    static bool SampleCameraYaw()
+    {
+        uint64_t p = CallNative("camera-get-dir-through-reticle", {});
+        float d[3];
+        if (!p || !SafeRead(p, d, sizeof(d)) || !std::isfinite(d[0]) || !std::isfinite(d[2]) || (d[0] == 0 && d[2] == 0)) return false;
+        s_localCamYaw = atan2f(d[0], d[2]);
+        return true;
+    }
+
+    static void SendLocalPad()
+    {
+        static PadPacket pk;
+        pk.h = { kMagic, kVersion, kKindPad, ++s_enemySeq, 0, 0 };
+        pk.camYaw = s_localCamYaw;
+        if (!SafeRead((uint64_t)GetModuleHandleW(nullptr) + kActivePadRva, pk.pad, sizeof(pk.pad))) return;
+        SendWorld(&pk, sizeof(pk));
+        s_padPktSent++;
+    }
+
+    // Rotates the left-stick pairs of a pad state by `a` radians (sender camera -> local camera).
+    static void RotateLeftStick(uint8_t* pad, float a)
+    {
+        float c = cosf(a), s = sinf(a);
+        for (int off : { 0x0, 0x10 })   // processed and raw left stick (x, y)
+        {
+            float* v = (float*)(pad + off);
+            float x = v[0], y = v[1];
+            v[0] = x * c - y * s; v[1] = x * s + y * c;
+        }
+    }
+
+    static void TwoJoelsTick()
+    {
+        if (!s_twoJoels) return;
+        SampleCameraYaw();
+        if (!s_peerOn) return;
+        SendLocalPad();
+        // Remote pad -> second Joel's joypad buffer (consumed by JoypadUpdateHook).
+        {
+            std::lock_guard<std::mutex> g(s_remotePadLock);
+            if (s_remotePadAt && GetTickCount64() - s_remotePadAt < 250)
+            {
+                memcpy(s_p2Pad, s_remotePad.pad, sizeof(s_p2Pad));
+                RotateLeftStick(s_p2Pad, s_remotePad.camYaw - s_localCamYaw);
+                s_p2PadLive = true;
+            }
+            else { memset(s_p2Pad, 0, sizeof(s_p2Pad)); s_p2PadLive = true; }   // partner gone: the second Joel stands still
+        }
+        // Drift correction against the partner's real position.
+        static ULONGLONG lastSnap = 0;
+        StatePacket r; ULONGLONG at;
+        { std::lock_guard<std::mutex> g(s_remoteLock); r = s_remote; at = s_remoteAt; }
+        uint64_t p2 = SecondPlayer();
+        float cur[3];
+        ULONGLONG now = GetTickCount64();
+        if (!p2 || !at || now - at > 500 || now - lastSnap < 1000 || !SafeRead(p2 + kPosOffset, cur, sizeof(cur))) return;
+        float dx = r.pos[0] - cur[0], dy = r.pos[1] - cur[1], dz = r.pos[2] - cur[2];
+        if (dx * dx + dy * dy + dz * dz < 2.0f * 2.0f) return;
+        SIZE_T w;
+        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(p2 + kPosOffset), r.pos, sizeof(r.pos), &w);
+        WriteProcessMemory(GetCurrentProcess(), (LPVOID)(p2 + kRotOffset), r.rot, sizeof(r.rot), &w);
+        lastSnap = now; s_p2Snaps++;
+    }
+
+    // SecondPlayer = joel: once per level, after the player has existed for 8 s, spawn the second Joel and split input.
+    static void AutoJoel2Tick()
+    {
+        static ULONGLONG seenAt = 0;
+        float p[3];
+        if (!s_twoJoels) return;
+        if (!ReadPlayerPos(p)) { seenAt = 0; s_autoJoel2Done = false; return; }
+        if (s_autoJoel2Done || SecondPlayer() || s_keepOldPlayer) { s_autoJoel2Done = true; return; }
+        if (!seenAt) { seenAt = GetTickCount64(); return; }
+        if (GetTickCount64() - seenAt < 8000) return;
+        s_autoJoel2Done = true;
+        { std::lock_guard<std::mutex> g(s_pendingLock); s_pendingLook[0] = 0; }
+        s_keepOldPlayer = true; s_pendingRespawn = true;
+        s_splitInput = true;
+        LOG(L"Coop: spawning the second Joel\n");
+    }
+
     // Called from the game's per-frame XInput poll (game main thread).
     static void Tick()
     {
@@ -1652,8 +1767,10 @@ namespace Coop
         SampleLocalHealth();
         UpdateStatusLine();
         RunGameThreadJob();
+        AutoJoel2Tick();
         RunPendingNatives();
         if (CoopQuiet()) { s_ellieCached = 0; s_companionCtl = 0; return; }
+        TwoJoelsTick();
         s_ellieCached = EllieAddr();
         s_companionCtl = CompanionDemeanorCtl(s_ellieCached);
         WorldTick();
@@ -1665,7 +1782,7 @@ namespace Coop
             SessionRulesTick();
             if (CoopQuiet()) return;
             PeerSendLocal();
-            ApplyRemoteToCompanion();
+            if (!s_twoJoels) ApplyRemoteToCompanion();   // with two Joels the buddy keeps her own AI
             return;
         }
         if (!s_ellieForce) return;
@@ -2047,6 +2164,16 @@ namespace Coop
             sprintf_s(reply, replyLen, "devobj=%p onDisc(3ef3)=%u 3f2f=%u 3f3d=%u", obj, f[0], f[1], f[2]);
             return;
         }
+        if (strncmp(cmd, "joel2", 5) == 0)
+        {
+            // joel2 [on|off]: two-Joels mode (second Joel driven by the partner's pad over the network)
+            if (strstr(cmd, " on")) { s_twoJoels = true; s_splitInput = true; }
+            if (strstr(cmd, " off")) s_twoJoels = false;
+            ULONGLONG age; { std::lock_guard<std::mutex> g(s_remotePadLock); age = s_remotePadAt ? GetTickCount64() - s_remotePadAt : 0; }
+            sprintf_s(reply, replyLen, "joel2 on=%d camYaw=%.2f padSent=%llu padRecv=%llu padAge=%llums snaps=%llu p2=%llx id=%u", (int)s_twoJoels.load(), s_localCamYaw,
+                (unsigned long long)s_padPktSent.load(), (unsigned long long)s_padPktRecv.load(), age, (unsigned long long)s_p2Snaps.load(), (unsigned long long)SecondPlayer(), s_p2Id.load());
+            return;
+        }
         if (strncmp(cmd, "split", 5) == 0)
         {
             // split [find] [on|off]: second Player on its own controller (XInput pad 1 -> joypad k=4)
@@ -2199,7 +2326,7 @@ namespace Coop
                 sscanf_s(cmd + 7, "%63s", look, (unsigned)sizeof(look));
                 for (char* c = look; *c; c++) if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_') { strcpy_s(reply, replyLen, "err bad look id"); return; }
                 { std::lock_guard<std::mutex> g(s_pendingLock); strcpy_s(s_pendingLook, look); }
-                s_keepOldPlayer = true; s_pendingRespawn = true;
+                s_keepOldPlayer = true; s_pendingRespawn = true; s_autoJoel2Done = true;
             }
             uint64_t p2 = s_secondPlayer, vt = 0; float v[3]{};
             bool ok = p2 && SafeRead(p2, &vt, 8) && SafeRead(p2 + kPosOffset, v, sizeof(v));
@@ -2544,6 +2671,10 @@ namespace Coop
         wchar_t role[32]{};
         GetPrivateProfileStringW(L"Coop", L"Role", L"host", role, 32, ini);
         s_autoBecome = _wcsicmp(role, L"companion") == 0;
+        wchar_t second[16]{};
+        GetPrivateProfileStringW(L"Coop", L"SecondPlayer", L"", second, 16, ini);   // joel: both play Joel (no Ellie respawn)
+        s_twoJoels = _wcsicmp(second, L"joel") == 0;
+        if (s_twoJoels) s_autoBecome = false;
         s_puppetMode = GetPrivateProfileIntW(L"Coop", L"PuppetMode", 1, ini) ? 1 : 0;
         LOG(L"Coop: role %s\n", s_autoBecome ? L"companion (plays Ellie)" : L"host (plays Joel)");
         if (GetPrivateProfileIntW(L"Coop", L"AutoStart", 0, ini) && wip[0])
