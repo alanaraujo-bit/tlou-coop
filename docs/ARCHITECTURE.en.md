@@ -14,7 +14,7 @@ tlou-i.exe
            ├─ input:   XInput hook (virtual pad), GetForegroundWindow hook (focus), raw-input fixups
            ├─ tracking: player pointer, companion record slot, actor-heap scanner
            ├─ puppet:  npc-move-to steering (mode 1) / locator writes + AI gate (mode 0)
-           ├─ peer:    UDP StatePacket v4, trust checks, HUD status line
+           ├─ peer:    UDP StatePacket v5 + world packets, trust checks, HUD status line
            ├─ natives: script-manager lookups, game-thread job queue
            └─ control: UDP 127.0.0.1:47600 text protocol for tooling
 ```
@@ -60,6 +60,29 @@ The game's own playable-Ellie path is a look-override respawn:
 
 A world-space BoundFrame is `{0x7fcccccc, 0x7fcccccc, …, +0x2c = 1.0f, +0x30 = position, +0x40 = quaternion}`.
 
+## Companion crouch
+
+The NPC demeanor controller lives at `npc+0x1d18 → [+8] → [0]` (vtable RVA `0x30b1f30`). Its vfunc `0x218` is `SetDemeanor(idx)`: it stores the index at `+0x78` (unless byte `+0x8e` is set). The NPC audio code treats **demeanor 3 as crouched** (`npc-crouch` sound), and on screen she really crouches. The buddy AI re-requests its own demeanor every frame, so the mod hooks `SetDemeanor` (RVA `0x150cbb4`) and substitutes 3 while the partner crouches; when they stand (or disappear) the override is dropped and the AI decides again. Command: `dem <0-5|off>`.
+
+## NPC census
+
+Every character has a process record (two equal pointers + a `0x7f…` header at `slot-0x40`). The census scans the actor heap for those pairs and keeps objects whose `+0x1d18` points at a controller with vtable `0x3092bf8` (NPC controller class). Each NPC's script name comes from vfunc `0x28` (e.g. `ellie`, `npc-huse-fist-1`) — names come from spawners, so they match on both PCs. It runs on a thread every 2 s; names are resolved on the game thread. The companion is found by name, which also works when her class changes between chapters. Command: `npcs`.
+
+## Shared world (v1)
+
+- **Host** (10 Hz): sends every NPC except the companion — name SID, position, rotation, health (`get-character-health`), dead flag. Packet `kind 2`, up to 32 entries of 40 bytes.
+- **Companion**: matches each entry to the local NPC with the same name. Host dead → `npc-kill`. Local health higher → `set-object-health(npc, float)`. Local health lower (the companion hit it) → sends a `kind 3` report (SID, health, dead) and waits for the host to confirm. Drift over 3 m → writes the locator.
+- **Host** applies reports: `npc-kill`, or `set-object-health` when the reported health is lower.
+
+Commands: `world [on|off] [host|companion] [follow|nofollow] [death|nodeath]`. Tool: `tools/fakeworld.ps1` plays the other PC.
+
+## Tasks and session rules
+
+- The task manager (RVA `0x471ce10`) hashes modules; module `[[+8]]` → sorted table `{count, keys*, values*}` of groups; group `[+0x28]` → same table of nodes; node `+0` name, `+8` key, `+0x28` task symbol (= `SID("<chapter>-<name>")`, same as `task-get-current-symbol`).
+- `task-play-debug!(group, key, continue)` loads any task (what the Play Task menu does). Command: `taskfind <sid> [list]`.
+- **Follow the host:** if the companion stays 15 s in a different section than the host, it finds the host's task node and calls `task-play-debug!`.
+- **Shared death:** the state packet carries `bit1 = dead`. When the partner goes down, the other side calls `RestartCheckpointInternal(0,0)` (works unpaused).
+- After triggering a reload the mod stays 10 s without natives or NPC writes, until a new player object exists.
 ## Script natives
 
 `ScriptManager_LookupClass(SID(name), 0)` returns an entry whose `+8` is a native `void fn(uint64_t* ret, uint32_t argc, uint64_t* argv)`. Arguments are 8-byte slots: SIDs (`StringId64`), integers, floats in the low 32 bits, or pointers. Useful ones found so far:
@@ -73,13 +96,17 @@ A world-space BoundFrame is `{0x7fcccccc, 0x7fcccccc, …, +0x2c = 1.0f, +0x30 =
 | `player-is-crouched?`, `character-is-crouched?` | the latter never reports the companion as crouched |
 | `task-get-current-symbol` | SID of the current task |
 | ⚠️ `get-player-max-health` | crashed when called with no args |
+| ⚠️ `npc-draw-firearm` | crashes (script stub shared with `npc-draw-long-gun`) |
+| `npc-give-weapon` | `(npc, weapon, int, bool)`; the player's pistol is `t1x-pistol-9mm`; Ellie starts with `t1x-switchblade` |
+| `get-character-health`, `set-object-health`, `npc-kill` | health (int), health (float), kill — used by the shared world |
+| `task-play-debug!` | `(group, key, continue)` — see Tasks |
 | `task-play-debug!` | returns 1 but does nothing in-game |
 
 The `call` control command runs any native: `call npc-move-to s:ellie p:x,y,z i:1 i:0 s:none i:0 i:0 i:0`. Enable the engine's debug console (`bShowDebugConsole = true`) to get its script errors in `T1X.Coop.console.log` — that's how argument lists were discovered.
 
 ## Network
 
-`StatePacket` (packed, 96 bytes): `magic 'TLCO'`, `version 4`, `kind`, `seq`, `pos[3]`, `rot[4]`, `flags` (bit0 crouched), `task[48]` (display-only, sanitised), `health`. Receiver checks: exact size, source IP == configured peer, magic, version, finite and sane position, unit-length quaternion. Latest sequence wins; stale after 500 ms.
+`StatePacket` (packed, 96 bytes, `kind 1`): `magic 'TLCO'`, `version 5`, `kind`, `seq`, `pos[3]`, `rot[4]`, `flags` (bit0 crouched, bit1 dead), `task[48]` (display-only, sanitised), `health`. Receiver checks: exact size, source IP == configured peer, magic, version, finite and sane position, unit-length quaternion. Latest sequence wins; stale after 500 ms. Other sizes are the shared-world packets (`kind 2` enemies, `kind 3` reports), validated separately (count, floats, health range).
 
 ## Control protocol (tooling)
 
@@ -97,6 +124,7 @@ Text over UDP `127.0.0.1:47600` (loopback only). Highlights:
 | `call <native> args…`, `native? <names…>` | natives |
 | `readf/readq/writef/writeq`, `snap/diff`, `tri`, `refs`, `findnear`, `vtfunc`, `chars`, `qfind` | memory research |
 | `label <text>` | big on-screen label |
+| `dem <0-5|off>`, `npcs`, `world …`, `taskfind <sid> [list]` | companion demeanor, NPC census, shared world/rules, task lookup |
 
 ## Tooling (`tools/`)
 
@@ -107,6 +135,7 @@ Text over UDP `127.0.0.1:47600` (loopback only). Highlights:
 
 ## Open problems
 
-1. **Companion crouch/aim.** The remote crouch flag arrives; the NPC won't crouch on command. Leads: buddy stealth logic mirrors the player's crouch only in encounters; a user saw her crouch once while walking under one of the `npc-move-to` symbol variants (unconfirmed which).
+1. **Ellie NPC aim/shoot.** The companion's damage already reaches the host through the shared world, but the buddy won't draw her gun outside combat: `npc-weapon-up`, `npc-aim-at-point` and `npc-fire-once-at-position` have no visible effect on her.
 2. **Joel model for the puppet.** Forcing Joel's look onto the female buddy makes her spawn fail (skeleton/archetype mismatch). Needs a male buddy archetype spawned in the level.
-3. **Shared world.** Enemies, deaths/checkpoints and pickups are still per-PC.
+3. **Shared world v2.** Enemy attack animations are local on each PC (only position/health/death sync); pickups, doors and encounter scripts are still per-PC.
+4. **Real two-PC test.** Everything was validated on one PC with the fake partner (`fakepeer.ps1`, `fakeworld.ps1`).

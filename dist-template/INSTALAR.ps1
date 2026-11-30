@@ -48,6 +48,9 @@ Port = $port
 AutoStart = 1
 Role = $role
 PuppetMode = 1
+EnemySync = 1
+SharedDeath = 1
+FollowHost = 1
 "@ | Set-Content -Path $ini -Encoding ASCII
 
 Write-Host ""

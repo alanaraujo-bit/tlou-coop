@@ -1,4 +1,4 @@
-TLOU Co-op (versão de teste v0.3) — The Last of Us Part I (PC, versão 1.1.3 / build 3817329)
+TLOU Co-op (versão de teste v0.4) — The Last of Us Part I (PC, versão 1.1.3 / build 3817329)
 
 O QUE FAZ
 - Um jogador é o HOST (joga de Joel). O outro é o COMPANION (joga de Ellie).
@@ -31,7 +31,8 @@ INSTALAÇÃO (nos dois PCs)
 COMO JOGAR
 1. Abram o jogo. Na tela de título, abram o menu de debug: Back + L3 no controle
    (ou Ctrl + ~ no teclado).
-2. Tasks > Play Task > escolham o MESMO capítulo e a MESMA tarefa nos dois PCs.
+2. Tasks > Play Task > escolham o MESMO capítulo nos dois PCs (se a tarefa do
+   companion for diferente, ele é levado para a do host em ~15 s).
 3. Esperem o texto ficar verde. No companion, deixem o jogo pausar e trocar para a
    Ellie sozinho (não mexam no controle nesses ~10 s).
 

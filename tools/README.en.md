@@ -11,6 +11,10 @@ PowerShell helpers that talk to the running mod through its control server (`UDP
 | `restart-game.ps1` | Copy the freshly built ASI into the game and restart it. |
 | `play-task.ps1 -Chapter N -Task M` | Jump to a chapter/task through the dev menu from the title screen. |
 | `fakepeer.ps1 -Track coop-x.track -Loop` | Stand-in for the second PC over real UDP (`-Static`, `-Health`, `-Task`). |
+| `fakeworld.ps1 -Play companion|host` | Plays the other PC in the shared world: lists the host's enemies, sends damage/kills (`-Name`, `-Health`, `-Kill`) or pretends to be the host (`-Pos`). |
+| `dev-cycle.ps1 [-Chapter -Task]` | Copies the ASI, restarts, loads the chapter and finds the companion — one command. |
+| `shot.ps1 [-X -Y -W -H]` | Small region screenshot (no overlays) for automated checks. |
+| `dismiss-dialogs.ps1` | Clicks "No" on the safe-mode prompt and "Don't send" on the crash reporter (unattended tests). |
 | `package.ps1` | Build `dist/TLOU-Coop-*.zip` (needs `$env:UAL_DLL`). |
 | `console.ps1` | Tail the engine debug console (`bShowDebugConsole = true`). |
 | `capture-burst.ps1` | Screen frames for GIFs. |

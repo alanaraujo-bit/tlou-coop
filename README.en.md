@@ -33,7 +33,7 @@ The game is strictly single-player. Ellie is a scripted AI companion that only t
 
 When this started there was **nothing to build on**: no multiplayer code in the campaign (the engine's network layer exists, but no gameplay is ever replicated), no SDK or mod tools, game logic shipped as compiled scripts inside Oodle-compressed archives, and characters that the engine constantly moves around in memory. The first question wasn't *how* to do co-op — it was whether it was possible at all.
 
-## 🎮 2. Where we are — v0.3
+## 🎮 2. Where we are — v0.4
 
 **Your friend plays as Ellie, on their own PC, in your game.**
 
@@ -55,7 +55,11 @@ What works today:
 |---|---|
 | 🎭 **Two roles** | `host` plays Joel. `companion` is automatically respawned as the game's own playable Ellie (the game pauses ~10 s while it switches). |
 | 🧍 **Natural puppet** | Ellie is steered with the game's own `npc-move-to`, so she paths, turns and changes gait like the real AI, matching your friend's speed. She teleports only if she falls more than 8 m behind. |
-| 📡 **Lightweight netcode** | 96-byte UDP packets at ~60 Hz: position, rotation, stance, current section and health. Packets from anyone but your partner are dropped. |
+| 🧎 **Crouch together** | When your friend crouches, Ellie crouches where they are (the mod pins the NPC's crouched *demeanor*, which the AI rewrites every frame). |
+| 🧟 **One world (v1)** | Enemies belong to the host: position, health and death go to the companion's PC; damage and kills the companion deals go back to the host. |
+| 💀 **Shared deaths** | If one of you goes down, both restart at the checkpoint. |
+| 🧭 **Follows the host** | If the companion stays ~15 s in a different section than the host, their game jumps to the host's section by itself. |
+| 📡 **Lightweight netcode** | 96-byte UDP packets at ~60 Hz (position, rotation, stance, section, health) + an enemy list at 10 Hz. Packets from anyone but your partner are dropped. |
 | 🟢 **Co-op HUD** | Connection, partner health, and warnings when you're in different sections or your partner is down. |
 | 🧰 **Installer** | `INSTALAR.ps1` asks "Joel or Ellie?" and your friend's IP, then installs everything. |
 | 🧪 **Testable alone** | A fake peer replays recorded movement over real UDP, so the whole network path can be tested on one PC. |
@@ -92,11 +96,12 @@ The full technical story is in **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.en.md)
 |---|---|---|
 | Movement & navigation | ✅ Done | — |
 | Network, HUD, health | ✅ Done | Real two-PC test sessions |
-| **Crouch / aim / shoot** | 🟡 Researching | The stance flag already travels over the network; the NPC doesn't obey it yet. Leads in the architecture doc. |
+| Crouch | ✅ Done | — |
+| **Aim / shoot on the puppet** | 🟡 Partial | Damage the companion deals already counts on the host (shared world). The Ellie NPC still won't draw her gun outside combat. |
 | Joel's model on the companion PC | 🔴 Blocked | The female companion can't take Joel's model; needs a male companion archetype spawned in the level. |
-| Shared enemies, deaths, checkpoints | ⚪ Planned | One authoritative world instead of two parallel ones. |
+| Shared enemies, deaths, checkpoints | 🟡 v1 | Enemy health, death and position + shared deaths. Missing: identical attack animations, items and doors. |
 | Chapters with Tess, Bill, Henry… | ⚪ Planned | Generalise companion tracking beyond Ellie. |
-| Follow the host's section automatically | ⚪ Planned | Today the HUD warns; the jump is manual. |
+| Follow the host's section automatically | ✅ Done | Test in chapters with long cutscenes. |
 
 Want to take one? See **[CONTRIBUTING.md](CONTRIBUTING.en.md)**.
 
@@ -135,6 +140,9 @@ Port = 47601          ; same on both PCs
 AutoStart = 1
 Role = host           ; host = Joel, companion = Ellie
 PuppetMode = 1        ; 1 = natural movement (AI on), 0 = teleport puppet (AI off)
+EnemySync = 1         ; the host's enemies count on both PCs
+SharedDeath = 1       ; if one goes down, both restart at the checkpoint
+FollowHost = 1        ; companion jumps to the host's section by itself
 ```
 To uninstall, delete those files (plus `T1X.Coop.log` and any `coop-*.track`).
 </details>
@@ -142,7 +150,7 @@ To uninstall, delete those files (plus `T1X.Coop.log` and any `coop-*.track`).
 ## Play
 
 1. Both start the game. At the title screen open the developer menu with **Back + L3** (or **Ctrl + ~**).
-2. **Tasks → Play Task**, and both pick the **same chapter and task**.
+2. **Tasks → Play Task**, and both pick the **same chapter** (if the companion lands in a different section, their game moves to the host's section in ~15 s).
 3. Wait for the HUD to turn green. On the companion PC, let the game pause and switch to Ellie — don't touch the controller for ~10 seconds.
 
 ## How it works
@@ -157,8 +165,8 @@ flowchart LR
     PB[Player state] --> NB[UDP sender]
     RB[UDP receiver] --> CB[Companion NPC<br/>npc-move-to]
   end
-  NA -- "StatePacket v4 (96 B, ~60 Hz)" --> RB
-  NB -- "StatePacket v4" --> RA
+  NA -- "StatePacket v5 (96 B, ~60 Hz) + enemies (10 Hz)" --> RB
+  NB -- "StatePacket v5 + damage/kills" --> RA
 ```
 
 A single ASI plugin (`T1X.Coop.asi`), loaded by [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader), restores the developer menu, tracks the player and the companion in memory, and calls the game's own script natives (`spawn-player`, `npc-move-to`, `get-player-health`, …) on the game thread. Offsets, protocols and tooling: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.en.md)**.

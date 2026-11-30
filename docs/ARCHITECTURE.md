@@ -61,6 +61,29 @@ O caminho do próprio jogo para a Ellie jogável é um respawn com troca de visu
 
 Um BoundFrame em espaço de mundo é `{0x7fcccccc, 0x7fcccccc, …, +0x2c = 1.0f, +0x30 = posição, +0x40 = quaternion}`.
 
+## Agachar da companheira
+
+O controlador de *demeanor* da NPC fica em `npc+0x1d18 → [+8] → [0]` (vtable RVA `0x30b1f30`). A vfunc `0x218` é `SetDemeanor(idx)`: guarda o índice em `+0x78` (a menos que o byte `+0x8e` esteja ligado). O código de áudio da NPC trata o **demeanor 3 como agachado** (som `npc-crouch`), e na tela ela agacha mesmo. A IA da buddy pede o próprio demeanor a cada quadro, então o mod intercepta `SetDemeanor` (RVA `0x150cbb4`) e troca o índice por 3 enquanto o parceiro está agachado; quando ele levanta (ou some), o override sai e a IA volta a decidir. Comando: `dem <0-5|off>`.
+
+## Censo de NPCs
+
+Todo personagem tem um registro de processo (par de ponteiros iguais + cabeçalho `0x7f…` em `slot-0x40`). O censo varre o heap de atores atrás desses pares e fica com os objetos cujo `+0x1d18` aponta para um controlador com vtable `0x3092bf8` (classe de controlador de NPC). O nome de script de cada NPC vem da vfunc `0x28` (ex.: `ellie`, `npc-huse-fist-1`) — os nomes saem dos spawners, então são iguais nos dois PCs. Roda numa thread a cada 2 s; os nomes são resolvidos na thread do jogo. A companheira é achada pelo nome, o que funciona mesmo quando a classe dela muda de capítulo. Comando: `npcs`.
+
+## Mundo compartilhado (v1)
+
+- **Host** (10 Hz): manda todos os NPCs (menos a companheira) — SID do nome, posição, rotação, vida (`get-character-health`), flag de morto. Pacote `kind 2`, até 32 entradas de 40 bytes.
+- **Companion**: para cada entrada acha o NPC local com o mesmo nome. Host morto → `npc-kill`. Vida local maior → `set-object-health(npc, float)`. Vida local menor (o companion bateu) → manda relatório `kind 3` (SID, vida, morto) e espera o host confirmar. Derivou mais de 3 m → escreve o locator.
+- **Host** aplica os relatórios: `npc-kill` ou `set-object-health` se a vida reportada for menor.
+
+Comandos: `world [on|off] [host|companion] [follow|nofollow] [death|nodeath]`. Ferramenta: `tools/fakeworld.ps1` faz o papel do outro PC.
+
+## Tarefas e regras de sessão
+
+- O gerenciador de tarefas (RVA `0x471ce10`) tem um hash de módulos; módulo `[[+8]]` → tabela ordenada `{count, keys*, values*}` de grupos; grupo `[+0x28]` → mesma tabela de nós; nó `+0` nome, `+8` chave, `+0x28` símbolo da tarefa (= `SID("<capítulo>-<nome>")`, o mesmo de `task-get-current-symbol`).
+- `task-play-debug!(grupo, chave, continue)` carrega qualquer tarefa (é o que o menu Play Task faz). Comando: `taskfind <sid> [list]`.
+- **Seguir o host:** se o companion fica 15 s num trecho diferente do host, acha o nó do trecho do host e chama `task-play-debug!`.
+- **Morte compartilhada:** o pacote de estado leva a flag `bit1 = morto`. Quando o parceiro cai, o outro chama `RestartCheckpointInternal(0,0)` (funciona sem pausa).
+- Depois de disparar um recarregamento, o mod fica 10 s sem chamar nativas nem mexer em NPCs, até existir um jogador novo.
 ## Nativas de script
 
 `ScriptManager_LookupClass(SID(nome), 0)` devolve uma entrada cujo `+8` é uma nativa `void fn(uint64_t* ret, uint32_t argc, uint64_t* argv)`. Os argumentos são slots de 8 bytes: SIDs (`StringId64`), inteiros, floats nos 32 bits baixos, ou ponteiros. As úteis encontradas até agora:
@@ -74,13 +97,17 @@ Um BoundFrame em espaço de mundo é `{0x7fcccccc, 0x7fcccccc, …, +0x2c = 1.0f
 | `player-is-crouched?`, `character-is-crouched?` | a segunda nunca reporta a companheira como agachada |
 | `task-get-current-symbol` | SID da tarefa atual |
 | ⚠️ `get-player-max-health` | crashou quando chamada sem argumentos |
+| ⚠️ `npc-draw-firearm` | crasha (é um stub de script compartilhado com `npc-draw-long-gun`) |
+| `npc-give-weapon` | `(npc, arma, int, bool)`; a pistola do jogador é `t1x-pistol-9mm`; a Ellie começa com `t1x-switchblade` |
+| `get-character-health`, `set-object-health`, `npc-kill` | vida (int), vida (float), matar — usadas no mundo compartilhado |
+| `task-play-debug!` | `(grupo, chave, continue)` — ver Tarefas |
 | `task-play-debug!` | retorna 1 mas não faz nada no jogo |
 
 O comando de controle `call` roda qualquer nativa: `call npc-move-to s:ellie p:x,y,z i:1 i:0 s:none i:0 i:0 i:0`. Ligue o console de debug da engine (`bShowDebugConsole = true`) pra ver os erros de script em `T1X.Coop.console.log` — foi assim que as listas de argumentos foram descobertas.
 
 ## Rede
 
-`StatePacket` (empacotado, 96 bytes): `magic 'TLCO'`, `version 4`, `kind`, `seq`, `pos[3]`, `rot[4]`, `flags` (bit0 agachado), `task[48]` (só exibição, sanitizado), `health`. Validações na recepção: tamanho exato, IP de origem == parceiro configurado, magic, versão, posição finita e plausível, quaternion unitário. A sequência mais nova vale; o estado expira em 500 ms.
+`StatePacket` (empacotado, 96 bytes, `kind 1`): `magic 'TLCO'`, `version 5`, `kind`, `seq`, `pos[3]`, `rot[4]`, `flags` (bit0 agachado, bit1 morto), `task[48]` (só exibição, sanitizado), `health`. Validações na recepção: tamanho exato, IP de origem == parceiro configurado, magic, versão, posição finita e plausível, quaternion unitário. A sequência mais nova vale; o estado expira em 500 ms. Pacotes de tamanho diferente são os do mundo compartilhado (`kind 2` inimigos, `kind 3` relatórios), validados à parte (contagem, floats, faixa de vida).
 
 ## Protocolo de controle (ferramentas)
 
@@ -99,6 +126,7 @@ Texto em UDP `127.0.0.1:47600` (só loopback). Principais comandos:
 | `devflags [offHex valor]` | ler/ligar os flags de debug da engine (`devflags 3f2f 0` = tela limpa) |
 | `readf/readq/writef/writeq`, `snap/diff`, `tri`, `refs`, `findnear`, `vtfunc`, `chars`, `qfind` | pesquisa de memória |
 | `label <texto>` | texto grande na tela |
+| `dem <0-5|off>`, `npcs`, `world …`, `taskfind <sid> [list]` | demeanor da companheira, censo de NPCs, mundo compartilhado/regras, tarefas |
 
 ## Ferramentas (`tools/`)
 
@@ -109,6 +137,7 @@ Texto em UDP `127.0.0.1:47600` (só loopback). Principais comandos:
 
 ## Problemas em aberto
 
-1. **Agachar/mirar da companheira.** A flag de agachado do parceiro chega pela rede; a NPC não agacha sob comando. Pistas: a lógica de furtividade da buddy só imita o agachar do jogador em encontros; uma pessoa viu ela agachar uma vez andando sob uma das variantes de símbolo do `npc-move-to` (não confirmado qual).
+1. **Mirar/atirar da Ellie NPC.** O dano do companion já chega ao host pelo mundo compartilhado, mas a buddy não saca a arma fora de combate: `npc-weapon-up`, `npc-aim-at-point` e `npc-fire-once-at-position` não têm efeito visível nela.
 2. **Modelo do Joel no fantoche.** Forçar o visual do Joel na buddy feminina faz o spawn dela falhar (esqueleto/arquétipo incompatível). Precisa de um arquétipo de buddy masculino spawnado na fase.
-3. **Mundo compartilhado.** Inimigos, mortes/checkpoints e itens ainda são separados em cada PC.
+3. **Mundo compartilhado v2.** Animações de ataque dos inimigos são locais em cada PC (só posição/vida/morte sincronizam); itens, portas e scripts de encontro ainda são separados.
+4. **Teste real entre dois PCs.** Tudo foi validado num PC com o parceiro falso (`fakepeer.ps1`, `fakeworld.ps1`).

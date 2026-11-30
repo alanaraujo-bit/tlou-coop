@@ -1,4 +1,5 @@
-# Builds dist\TLOU-Coop-v0.3.zip: loader, mod, ini template and the PT-BR readme.
+param([string]$Version = 'v0.4')
+# Builds dist\TLOU-Coop-<Version>.zip: loader, mod, ini template and the PT-BR readme.
 $repo = Split-Path $PSScriptRoot -Parent
 $out = Join-Path $repo 'dist\TLOU-Coop'
 Remove-Item -Recurse -Force (Join-Path $repo 'dist') -ErrorAction SilentlyContinue
@@ -24,8 +25,12 @@ Port = 47601
 AutoStart = 1
 ; host = joga de Joel, companion = joga de Ellie
 Role = host
+; inimigos do host valem nos dois PCs / se um cai os dois voltam ao checkpoint / companion segue o trecho do host
+EnemySync = 1
+SharedDeath = 1
+FollowHost = 1
 "@
-Compress-Archive -Path "$out\*" -DestinationPath (Join-Path $repo 'dist\TLOU-Coop-v0.3.zip') -Force
+Compress-Archive -Path "$out\*" -DestinationPath (Join-Path $repo "dist\TLOU-Coop-$Version.zip") -Force
 Get-ChildItem (Join-Path $repo 'dist') -Recurse | Select-Object FullName, Length
 
 

@@ -33,7 +33,7 @@ O jogo é estritamente single-player. A Ellie é uma companheira roteirizada que
 
 No começo **não havia nada em que se apoiar**: nenhum código de multiplayer na campanha (a camada de rede da engine existe, mas nenhum gameplay é sincronizado), nenhum SDK nem ferramenta de mod, a lógica do jogo em scripts compilados dentro de arquivos comprimidos com Oodle, e personagens que a engine muda de lugar na memória o tempo todo. A primeira pergunta não era *como* fazer co-op — era se dava pra fazer.
 
-## 🎮 2. Onde estamos — v0.3
+## 🎮 2. Onde estamos — v0.4
 
 **Seu amigo joga de Ellie, no PC dele, dentro do seu jogo.**
 
@@ -55,7 +55,11 @@ O que já funciona:
 |---|---|
 | 🎭 **Dois papéis** | `host` joga de Joel. `companion` vira automaticamente a Ellie jogável do próprio jogo (o jogo pausa ~10 s durante a troca). |
 | 🧍 **Fantoche natural** | A Ellie é guiada com o `npc-move-to` do jogo: desvia, vira e muda de passo como a IA, acompanhando a velocidade do seu amigo. Só teleporta se ficar a mais de 8 m. |
-| 📡 **Rede leve** | Pacotes UDP de 96 bytes a ~60 Hz: posição, rotação, postura, trecho atual e vida. Pacotes de qualquer um que não seja o parceiro são descartados. |
+| 🧎 **Agachar junto** | Quando seu amigo agacha, a Ellie agacha no lugar dele (o mod fixa o *demeanor* agachado da NPC, que a IA reescreve a cada quadro). |
+| 🧟 **Um mundo só (v1)** | Os inimigos são do host: posição, vida e morte vão pro PC do companion; dano e abates que o companion faz voltam pro host. |
+| 💀 **Mortes compartilhadas** | Se um cai, os dois voltam ao checkpoint. |
+| 🧭 **Segue o host** | Se o companion ficar ~15 s num trecho diferente do host, o jogo dele pula pro trecho do host sozinho. |
+| 📡 **Rede leve** | Pacotes UDP de 96 bytes a ~60 Hz (posição, rotação, postura, trecho, vida) + lista de inimigos a 10 Hz. Pacotes de qualquer um que não seja o parceiro são descartados. |
 | 🟢 **HUD de co-op** | Conexão, vida do parceiro e avisos de trecho diferente ou parceiro caído. |
 | 🧰 **Instalador** | O `INSTALAR.ps1` pergunta "Joel ou Ellie?" e o IP do amigo, e instala tudo. |
 | 🧪 **Testável sozinho** | Um parceiro falso reproduz movimento gravado por UDP de verdade, pra testar a rede inteira num PC só. |
@@ -92,11 +96,12 @@ A história técnica completa está em **[docs/ARCHITECTURE.md](docs/ARCHITECTUR
 |---|---|---|
 | Movimento e navegação | ✅ Pronto | — |
 | Rede, HUD, vida | ✅ Pronto | Sessões de teste reais entre dois PCs |
-| **Agachar / mirar / atirar** | 🟡 Pesquisando | A postura já vai pela rede; a NPC ainda não obedece. Pistas no documento de arquitetura. |
+| Agachar | ✅ Pronto | — |
+| **Mirar / atirar no fantoche** | 🟡 Parcial | O dano que o companion causa já vale no host (via mundo compartilhado). A Ellie NPC ainda não saca a arma fora de combate. |
 | Modelo do Joel no PC do companion | 🔴 Bloqueado | A companheira feminina não aceita o modelo do Joel; precisa de um arquétipo masculino na fase. |
-| Inimigos, mortes e checkpoints compartilhados | ⚪ Planejado | Um mundo único em vez de dois paralelos. |
+| Inimigos, mortes e checkpoints compartilhados | 🟡 v1 | Vida, morte e posição dos inimigos + morte compartilhada. Falta: animações de ataque idênticas, itens e portas. |
 | Capítulos com Tess, Bill, Henry… | ⚪ Planejado | Generalizar o rastreio da companhia além da Ellie. |
-| Seguir o trecho do host sozinho | ⚪ Planejado | Hoje o HUD avisa; o pulo é manual. |
+| Seguir o trecho do host sozinho | ✅ Pronto | Testar em capítulos com cutscenes longas. |
 
 Quer pegar um desses? Veja o **[CONTRIBUTING.md](CONTRIBUTING.md)**.
 
@@ -135,6 +140,9 @@ Port = 47601          ; igual nos dois PCs
 AutoStart = 1
 Role = host           ; host = Joel, companion = Ellie
 PuppetMode = 1        ; 1 = movimento natural (IA ligada), 0 = fantoche por teleporte (IA desligada)
+EnemySync = 1         ; inimigos do host valem nos dois PCs
+SharedDeath = 1       ; se um cai, os dois voltam ao checkpoint
+FollowHost = 1        ; companion pula sozinho pro trecho do host
 ```
 Pra desinstalar, apague esses arquivos (e também `T1X.Coop.log` e qualquer `coop-*.track`).
 </details>
@@ -142,7 +150,7 @@ Pra desinstalar, apague esses arquivos (e também `T1X.Coop.log` e qualquer `coo
 ## Como jogar
 
 1. Os dois abrem o jogo. Na tela de título, abram o menu de debug com **Back + L3** (ou **Ctrl + ~**).
-2. **Tasks → Play Task** → os dois escolhem o **mesmo capítulo e tarefa**.
+2. **Tasks → Play Task** → os dois escolhem o **mesmo capítulo** (se o companion cair num trecho diferente, o jogo dele vai pro trecho do host em ~15 s).
 3. Esperem o HUD ficar verde. No PC do companion, deixem o jogo pausar e trocar pra Ellie sozinho (não mexam no controle por ~10 s).
 
 ## Como funciona
@@ -157,8 +165,8 @@ flowchart LR
     PB[Estado do jogador] --> NB[Envio UDP]
     RB[Recepção UDP] --> CB[Companheira NPC<br/>npc-move-to]
   end
-  NA -- "StatePacket v4 (96 B, ~60 Hz)" --> RB
-  NB -- "StatePacket v4" --> RA
+  NA -- "StatePacket v5 (96 B, ~60 Hz) + inimigos (10 Hz)" --> RB
+  NB -- "StatePacket v5 + dano/abates" --> RA
 ```
 
 Um único plugin ASI (`T1X.Coop.asi`), carregado pelo [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader), restaura o menu de debug, acompanha o jogador e a companheira na memória e chama as nativas de script do próprio jogo (`spawn-player`, `npc-move-to`, `get-player-health`, …) na thread do jogo. Offsets, protocolo e ferramentas: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
