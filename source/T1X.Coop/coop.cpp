@@ -1432,9 +1432,23 @@ namespace Coop
         uint64_t p = s_p2Live;
         return (p && GetTickCount64() - s_p2SeenAt < 500) ? p : 0;
     }
+    // The second Joel never dies locally: his real health lives on the partner's PC, and a Player dying here would run the
+    // local death/restart flow. Health component at Player+0x708: vfunc 0xb8 GetHealth, 0x58 SetHealth. Game thread only.
+    static int32_t s_p2MaxHealth = 0;
+    static void KeepSecondJoelAlive()
+    {
+        uint64_t p2 = SecondPlayer(), comp = 0, vt = 0, getFn = 0, setFn = 0, lo = (uint64_t)GetModuleHandleW(nullptr);
+        if (!p2 || !SafeRead(p2 + 0x708, &comp, 8) || !SafeRead(comp, &vt, 8) || !SafeRead(vt + 0xb8, &getFn, 8) || !SafeRead(vt + 0x58, &setFn, 8)) return;
+        if (getFn < lo || getFn > lo + 0x8000000 || setFn < lo || setFn > lo + 0x8000000) return;
+        int32_t h = ((int32_t (*)(uint64_t))getFn)(comp);
+        if (h > s_p2MaxHealth) s_p2MaxHealth = h;
+        if (s_p2MaxHealth > 0 && h < s_p2MaxHealth) ((void (*)(uint64_t, uint64_t))setFn)(comp, (uint64_t)s_p2MaxHealth);
+    }
+
     static void SplitInputTick()
     {
         if (!s_splitInput) return;
+        KeepSecondJoelAlive();
         uint64_t J = 0;
         if (SafeRead((uint64_t)GetModuleHandleW(nullptr) + kJoypadGlobalRva, &J, 8) && J) s_p2Joypad = J + 0x540 + kP2JoypadIdx * 0x2430ull;
     }
@@ -2264,6 +2278,21 @@ namespace Coop
             uint8_t f[4]{};
             if (obj) { SafeRead((uint64_t)obj + 0x3ef3, &f[0], 1); SafeRead((uint64_t)obj + 0x3f2f, &f[1], 1); SafeRead((uint64_t)obj + 0x3f3d, &f[2], 1); }
             sprintf_s(reply, replyLen, "devobj=%p onDisc(3ef3)=%u 3f2f=%u 3f3d=%u", obj, f[0], f[1], f[2]);
+            return;
+        }
+        if (strncmp(cmd, "p2hp", 4) == 0)
+        {
+            if (!RunOnGameThread(cmd, reply, replyLen)) strcpy_s(reply, replyLen, "err game thread");
+            return;
+        }
+        if (strncmp(cmd, "gt:p2hp", 7) == 0)
+        {
+            // p2hp [n]: read (or set, test only) the second Joel's health
+            uint64_t p2 = SecondPlayer(), comp = 0, vt = 0, getFn = 0, setFn = 0;
+            if (!p2 || !SafeRead(p2 + 0x708, &comp, 8) || !SafeRead(comp, &vt, 8) || !SafeRead(vt + 0xb8, &getFn, 8) || !SafeRead(vt + 0x58, &setFn, 8)) { strcpy_s(reply, replyLen, "err no second Joel"); return; }
+            int n = -1;
+            if (sscanf_s(cmd + 7, "%d", &n) == 1 && n >= 0) ((void (*)(uint64_t, uint64_t))setFn)(comp, (uint64_t)n);
+            sprintf_s(reply, replyLen, "p2 health=%d max=%d", ((int32_t (*)(uint64_t))getFn)(comp), s_p2MaxHealth);
             return;
         }
         if (strncmp(cmd, "joel2", 5) == 0)
